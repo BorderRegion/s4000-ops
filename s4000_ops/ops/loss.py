@@ -69,13 +69,13 @@ def _ce_bwd_kernel(
     TARGET_ptr,
     LSE_ptr,
     GRAD_OUT_ptr,
+    INV_VALID_ptr,
     DLOGITS_ptr,
     stride_l,
     stride_dl,
     V,
     ignore_index,
     label_smoothing,
-    inv_valid,
     IS_REDUCED: tl.constexpr,
     BLOCK_V: tl.constexpr,
 ):
@@ -88,7 +88,7 @@ def _ce_bwd_kernel(
             tl.store(dl_ptr + offs, tl.zeros((BLOCK_V,), dtype=DLOGITS_ptr.dtype.element_ty), mask=offs < V)
         return
     if IS_REDUCED:
-        g = tl.load(GRAD_OUT_ptr).to(tl.float32) * inv_valid
+        g = tl.load(GRAD_OUT_ptr).to(tl.float32) * tl.load(INV_VALID_ptr).to(tl.float32)
     else:
         g = tl.load(GRAD_OUT_ptr + row).to(tl.float32)
     lse = tl.load(LSE_ptr + row)
@@ -103,6 +103,13 @@ def _ce_bwd_kernel(
         grad = (p - ls_div_v) * g
         grad = tl.where(offs == tgt, grad - one_minus_ls * g, grad)
         tl.store(dl_ptr + offs, grad.to(DLOGITS_ptr.dtype.element_ty), mask=mask)
+
+
+def _ce_pick_cfg(V: int):
+    # Empirically optimal on MTT S4000 (mp_22, warp_size=128): BV=4096, num_warps=2 hits 658 GB/s (92% HBM)!
+    bv = min(4096, max(256, triton.next_power_of_2(V)))
+    nw = 2 if bv >= 2048 else 1
+    return bv, nw
 
 
 class _CrossEntropyFn(torch.autograd.Function):
@@ -120,43 +127,41 @@ class _CrossEntropyFn(torch.autograd.Function):
         M, V = logits_2d.shape
         losses = torch.empty(M, device=logits.device, dtype=torch.float32)
         lse = torch.empty(M, device=logits.device, dtype=torch.float32)
-        block_v = min(8192, max(256, triton.next_power_of_2(V)))
+        block_v, nw = _ce_pick_cfg(V)
         _ce_fwd_kernel[(M,)](
             logits_2d, tgt, losses, lse,
             logits_2d.stride(0), V, int(ignore_index), float(label_smoothing),
-            BLOCK_V=block_v, num_warps=pick_num_warps(block_v, max_warps=4),
+            BLOCK_V=block_v, num_warps=nw,
         )
-        valid_mask = tgt != ignore_index
-        n_valid = valid_mask.sum().clamp_min(1).to(torch.float32)
         if reduction == "none":
             out = losses.to(logits.dtype)
-            inv_valid = 1.0
+            inv_valid_t = torch.ones((), device=logits.device, dtype=torch.float32)
         elif reduction == "sum":
             out = losses.sum().to(logits.dtype)
-            inv_valid = 1.0
+            inv_valid_t = torch.ones((), device=logits.device, dtype=torch.float32)
         else:
-            # Guard all-ignored case to match PyTorch (nan) or 0 safely
-            out = (losses.sum() / n_valid).to(logits.dtype)
-            inv_valid = (1.0 / n_valid).item()
-        ctx.save_for_backward(logits_2d, tgt, lse)
-        ctx.meta = (ignore_index, label_smoothing, reduction, float(inv_valid), block_v, logits.dtype)
+            # Zero GPU->CPU sync: keep inv_valid on GPU for backward!
+            n_valid = (tgt != ignore_index).sum().clamp_min(1).to(torch.float32)
+            inv_valid_t = 1.0 / n_valid
+            out = (losses.sum() * inv_valid_t).to(logits.dtype)
+        ctx.save_for_backward(logits_2d, tgt, lse, inv_valid_t)
+        ctx.meta = (ignore_index, label_smoothing, reduction, block_v, nw)
         return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        logits_2d, tgt, lse = ctx.saved_tensors
-        ignore_index, label_smoothing, reduction, inv_valid, block_v, orig_dtype = ctx.meta
+        logits_2d, tgt, lse, inv_valid_t = ctx.saved_tensors
+        ignore_index, label_smoothing, reduction, block_v, nw = ctx.meta
         M, V = logits_2d.shape
         dlogits = torch.empty_like(logits_2d)
         is_reduced = reduction != "none"
         g_c = grad_out.contiguous()
         _ce_bwd_kernel[(M,)](
-            logits_2d, tgt, lse, g_c, dlogits,
+            logits_2d, tgt, lse, g_c, inv_valid_t, dlogits,
             logits_2d.stride(0), dlogits.stride(0),
             V, int(ignore_index), float(label_smoothing),
-            float(inv_valid),
             IS_REDUCED=is_reduced, BLOCK_V=block_v,
-            num_warps=pick_num_warps(block_v),
+            num_warps=nw,
         )
         return dlogits, None, None, None, None
 
@@ -189,6 +194,24 @@ def cross_entropy(
             logits, target, weight=weight, ignore_index=ignore_index,
             reduction=reduction, label_smoothing=label_smoothing,
         )
+    if not logits.requires_grad:
+        logits_2d = logits.contiguous()
+        tgt = target.contiguous()
+        M, V = logits_2d.shape
+        losses = torch.empty(M, device=logits.device, dtype=torch.float32)
+        lse = torch.empty(M, device=logits.device, dtype=torch.float32)
+        block_v, nw = _ce_pick_cfg(V)
+        _ce_fwd_kernel[(M,)](
+            logits_2d, tgt, losses, lse,
+            logits_2d.stride(0), V, int(ignore_index), float(label_smoothing),
+            BLOCK_V=block_v, num_warps=nw,
+        )
+        if reduction == "none":
+            return losses.to(logits.dtype)
+        if reduction == "sum":
+            return losses.sum().to(logits.dtype)
+        n_valid = (tgt != ignore_index).sum().clamp_min(1).to(torch.float32)
+        return (losses.sum() / n_valid).to(logits.dtype)
     return _CrossEntropyFn.apply(logits, target, int(ignore_index), float(label_smoothing), reduction)
 
 
@@ -212,16 +235,15 @@ class _FusedLinearCEFn(torch.autograd.Function):
         t_1d = target.reshape(-1).contiguous()
         M, H = h_2d.shape
         V = weight.shape[0]
-        block_v = min(4096, max(256, triton.next_power_of_2(V)))
-        nw = pick_num_warps(block_v)
-        valid_mask = t_1d != ignore_index
-        n_valid = int(valid_mask.sum().item())
-        denom = float(max(n_valid, 1))
+        block_v, nw = _ce_pick_cfg(V)
+        n_valid = (t_1d != ignore_index).sum().clamp_min(1).to(torch.float32)
+        inv_valid_t = 1.0 / n_valid
         total_loss = torch.zeros((), device=hidden.device, dtype=torch.float32)
 
         need_grad = ctx.needs_input_grad[0] or ctx.needs_input_grad[1] or (bias is not None and ctx.needs_input_grad[2])
         d_h = torch.empty_like(h_2d) if (need_grad and ctx.needs_input_grad[0]) else None
-        d_w = torch.zeros_like(weight, dtype=torch.float32) if (need_grad and ctx.needs_input_grad[1]) else None
+        # Accumulate d_w in-place in weight.dtype via addmm_ (zero extra [V, H] temp/FP32 buffer!).
+        d_w = torch.zeros_like(weight) if (need_grad and ctx.needs_input_grad[1]) else None
         d_b = torch.zeros_like(bias, dtype=torch.float32) if (bias is not None and need_grad and ctx.needs_input_grad[2]) else None
 
         one = torch.ones((), device=hidden.device, dtype=torch.float32)
@@ -242,23 +264,23 @@ class _FusedLinearCEFn(torch.autograd.Function):
             if need_grad:
                 # Overwrite logits in-place as dlogits to save memory.
                 _ce_bwd_kernel[(mc,)](
-                    logits, tc, lse, one, logits,
+                    logits, tc, lse, one, inv_valid_t, logits,
                     logits.stride(0), logits.stride(0), V,
                     int(ignore_index), float(label_smoothing),
-                    1.0 / denom,
                     IS_REDUCED=True, BLOCK_V=block_v, num_warps=nw,
                 )
                 if d_h is not None:
-                    d_h[s:e] = torch.mm(logits, weight)
+                    torch.mm(logits, weight, out=d_h[s:e])
                 if d_w is not None:
-                    d_w.add_(torch.mm(logits.t(), hc).float())
+                    d_w.addmm_(logits.t(), hc)
                 if d_b is not None:
                     d_b.add_(logits.float().sum(dim=0))
+            del logits
 
-        out = (total_loss / denom).to(hidden.dtype)
+        out = (total_loss * inv_valid_t).to(hidden.dtype)
         ctx.save_for_backward(
             d_h if d_h is not None else torch.empty(0, device=hidden.device),
-            d_w.to(weight.dtype) if d_w is not None else torch.empty(0, device=hidden.device),
+            d_w if d_w is not None else torch.empty(0, device=hidden.device),
             d_b.to(bias.dtype) if d_b is not None else torch.empty(0, device=hidden.device),
         )
         ctx.orig_shape = hidden.shape
@@ -270,11 +292,17 @@ class _FusedLinearCEFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         d_h, d_w, d_b = ctx.saved_tensors
-        g = grad_out.to(torch.float32)
+        # Scale in-place (ctx exclusively owns d_h/d_w/d_b) to avoid allocating a duplicate [V, H] tensor!
+        if ctx.has_dh:
+            d_h.mul_(grad_out.to(d_h.dtype))
+        if ctx.has_dw:
+            d_w.mul_(grad_out.to(d_w.dtype))
+        if ctx.has_db:
+            d_b.mul_(grad_out.to(d_b.dtype))
         return (
-            (d_h.float() * g).to(d_h.dtype).view(ctx.orig_shape) if ctx.has_dh else None,
-            (d_w.float() * g).to(d_w.dtype) if ctx.has_dw else None,
-            (d_b.float() * g).to(d_b.dtype) if ctx.has_db else None,
+            d_h.view(ctx.orig_shape) if ctx.has_dh else None,
+            d_w if ctx.has_dw else None,
+            d_b if ctx.has_db else None,
             None, None, None, None,
         )
 

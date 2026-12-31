@@ -98,7 +98,7 @@ def patch(
                 and input.ndim == 2
                 and (
                     (input.dtype == torch.float16 and label_smoothing > 0.0)
-                    or input.shape[-1] >= 65536
+                    or input.shape[-1] >= 16384
                 )
             ):
                 return _s4000_ce(

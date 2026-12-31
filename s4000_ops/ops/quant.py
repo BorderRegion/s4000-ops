@@ -208,6 +208,42 @@ def _dequant_int8_weight(w_q: torch.Tensor, w_scale: torch.Tensor, dtype: torch.
     return w_q.to(dtype) * w_scale.to(dtype).view(N, 1)
 
 
+@triton.jit
+def _w8a16_int8_wmma_kernel(
+    X_ptr,
+    WQ_ptr,
+    WS_ptr,
+    BIAS_ptr,
+    Y_ptr,
+    M,
+    N,
+    K,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mm = rm < M
+    nm = rn < N
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        rk = k0 + tl.arange(0, BLOCK_K)
+        km = rk < K
+        x = tl.load(X_ptr + rm[:, None] * K + rk[None, :], mask=mm[:, None] & km[None, :], other=0.0)
+        wq = tl.load(WQ_ptr + rn[None, :] * K + rk[:, None], mask=nm[None, :] & km[:, None], other=0).to(x.dtype)
+        acc = tl.dot(x, wq, acc)
+    ws = tl.load(WS_ptr + rn, mask=nm, other=0.0).to(tl.float32)
+    acc = acc * ws[None, :]
+    if HAS_BIAS:
+        b = tl.load(BIAS_ptr + rn, mask=nm, other=0.0).to(tl.float32)
+        acc = acc + b[None, :]
+    tl.store(Y_ptr + rm[:, None] * N + rn[None, :], acc.to(Y_ptr.dtype.element_ty), mask=mm[:, None] & nm[None, :])
+
+
 def w8a16_int8_linear(
     x: torch.Tensor,
     w_q: torch.Tensor,
@@ -215,13 +251,32 @@ def w8a16_int8_linear(
     bias: Optional[torch.Tensor] = None,
     group_size: int = -1,
 ) -> torch.Tensor:
-    """W8A16 INT8 weight-only linear (2x smaller weights, fast Triton GEMV for small M)."""
+    """W8A16 INT8 weight-only linear (2x smaller weights; C++ GEMV for M=1, WMMA Triton for M=2..64)."""
     orig_shape = x.shape
     K = orig_shape[-1]
     N = w_q.shape[0]
     x2d = x.reshape(-1, K).contiguous()
     M = x2d.shape[0]
     per_group = group_size > 0 and w_scale.ndim == 2
+    if (
+        x.device.type == "musa"
+        and 2 <= M <= 64
+        and not per_group
+        and x.dtype in (torch.bfloat16, torch.float16)
+    ):
+        wq_c = w_q.contiguous()
+        ws_c = w_scale.reshape(-1).contiguous()
+        if ws_c.numel() == 1:
+            ws_c = ws_c.expand(N).contiguous()
+        y = torch.empty((M, N), device=x.device, dtype=x.dtype)
+        bm = 16 if M <= 16 else 32
+        has_b = bias is not None
+        _w8a16_int8_wmma_kernel[(triton.cdiv(N, 64), triton.cdiv(M, bm))](
+            x2d, wq_c, ws_c, bias.contiguous() if has_b else y, y,
+            M, N, K, HAS_BIAS=has_b, BLOCK_M=bm, BLOCK_N=64, BLOCK_K=64,
+            num_warps=2, num_stages=2, en_wmma=True,
+        )
+        return y.view(*orig_shape[:-1], N)
     if x.device.type == "musa" and M <= 8 and (not per_group or group_size >= 64):
         ext = get_native_ext()
         if ext is not None and (K % 16 == 0) and hasattr(ext, "w8a16_int8_gemv") and x.dtype in (torch.bfloat16, torch.float16, torch.float32):
@@ -368,6 +423,44 @@ def _dequant_fp8_tensor(t_fp8: torch.Tensor, dtype: torch.dtype) -> torch.Tensor
     return dst
 
 
+@triton.jit
+def _w8a16_fp8_wmma_kernel(
+    X_ptr,
+    WU8_ptr,
+    WS_ptr,
+    BIAS_ptr,
+    Y_ptr,
+    M,
+    N,
+    K,
+    IS_E5M2: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mm = rm < M
+    nm = rn < N
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        rk = k0 + tl.arange(0, BLOCK_K)
+        km = rk < K
+        x = tl.load(X_ptr + rm[:, None] * K + rk[None, :], mask=mm[:, None] & km[None, :], other=0.0)
+        raw = tl.load(WU8_ptr + rn[None, :] * K + rk[:, None], mask=nm[None, :] & km[:, None], other=0)
+        wf = (_fp8_e5m2_to_fp32(raw) if IS_E5M2 else _fp8_e4m3_to_fp32(raw)).to(x.dtype)
+        acc = tl.dot(x, wf, acc)
+    ws = tl.load(WS_ptr + rn, mask=nm, other=0.0).to(tl.float32)
+    acc = acc * ws[None, :]
+    if HAS_BIAS:
+        b = tl.load(BIAS_ptr + rn, mask=nm, other=0.0).to(tl.float32)
+        acc = acc + b[None, :]
+    tl.store(Y_ptr + rm[:, None] * N + rn[None, :], acc.to(Y_ptr.dtype.element_ty), mask=mm[:, None] & nm[None, :])
+
+
 def w8a16_fp8_linear(
     x: torch.Tensor,
     w_fp8: torch.Tensor,
@@ -383,6 +476,27 @@ def w8a16_fp8_linear(
     x2d = x.reshape(-1, K).contiguous()
     M = x2d.shape[0]
     per_group = group_size > 0 and w_scale.ndim == 2
+    if (
+        x.device.type == "musa"
+        and 2 <= M <= 64
+        and not per_group
+        and x.dtype in (torch.bfloat16, torch.float16)
+    ):
+        w_u8 = w_fp8.view(torch.uint8).contiguous()
+        ws_c = w_scale.reshape(-1).contiguous()
+        if ws_c.numel() == 1:
+            ws_c = ws_c.expand(N).contiguous()
+        y = torch.empty((M, N), device=x.device, dtype=x.dtype)
+        bm = 16 if M <= 16 else 32
+        has_b = bias is not None
+        _w8a16_fp8_wmma_kernel[(triton.cdiv(N, 64), triton.cdiv(M, bm))](
+            x2d, w_u8, ws_c, bias.contiguous() if has_b else y, y,
+            M, N, K,
+            IS_E5M2=(w_fp8.dtype == torch.float8_e5m2),
+            HAS_BIAS=has_b, BLOCK_M=bm, BLOCK_N=64, BLOCK_K=64,
+            num_warps=2, num_stages=2, en_wmma=True,
+        )
+        return y.view(*orig_shape[:-1], N)
     if x.device.type == "musa" and M <= 8 and (not per_group or group_size >= 64):
         w_u8 = w_fp8.view(torch.uint8).contiguous()
         ws_c = w_scale.contiguous()
@@ -475,15 +589,15 @@ def quantize_int4_groupwise(
     wg = w.float().view(N, G, group_size)
     if symmetric:
         amax = wg.abs().amax(dim=-1).clamp_min(1e-8)
-        scales = (amax / 7.0).to(w.dtype)
-        q = (wg / scales.float().unsqueeze(-1)).round().clamp(-8, 7) + 8.0
+        scales = (amax / 7.0).contiguous()
+        q = (wg / scales.unsqueeze(-1)).round().clamp(-8, 7) + 8.0
         packed = pack_int4_weight(q.to(torch.uint8).view(N, K))
         return packed, scales, None
     wmin = wg.amin(dim=-1)
     wmax = wg.amax(dim=-1)
-    scales = ((wmax - wmin).clamp_min(1e-8) / 15.0).to(w.dtype)
-    zeros = wmin.to(w.dtype)
-    q = ((wg - wmin.unsqueeze(-1)) / scales.float().unsqueeze(-1)).round().clamp(0, 15)
+    scales = ((wmax - wmin).clamp_min(1e-8) / 15.0).contiguous()
+    zeros = wmin.contiguous()
+    q = ((wg - wmin.unsqueeze(-1)) / scales.unsqueeze(-1)).round().clamp(0, 15)
     packed = pack_int4_weight(q.to(torch.uint8).view(N, K))
     return packed, scales, zeros
 
@@ -606,6 +720,58 @@ def _dequant_int4_weight(
     return w.view(N, K)
 
 
+@triton.jit
+def _w4a16_int4_wmma_kernel(
+    X_ptr,
+    WP_ptr,
+    SC_ptr,
+    ZP_ptr,
+    BIAS_ptr,
+    Y_ptr,
+    M,
+    N,
+    K,
+    NUM_GROUPS,
+    GROUP_SIZE: tl.constexpr,
+    HAS_ZEROS: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mm = rm < M
+    nm = rn < N
+    K2 = K // 2
+    BK2: tl.constexpr = BLOCK_K // 2
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        rk = k0 + tl.arange(0, BLOCK_K)
+        x = tl.load(X_ptr + rm[:, None] * K + rk[None, :], mask=mm[:, None] & (rk[None, :] < K), other=0.0)
+        rk2 = (k0 // 2) + tl.arange(0, BK2)
+        p = tl.load(WP_ptr + rn[:, None] * K2 + rk2[None, :], mask=nm[:, None] & (rk2[None, :] < K2), other=0).to(tl.uint32)
+        lo = (p & 0x0F).to(tl.float32)
+        hi = ((p >> 4) & 0x0F).to(tl.float32)
+        g = k0 // GROUP_SIZE
+        sc = tl.load(SC_ptr + rn * NUM_GROUPS + g, mask=nm, other=0.0).to(tl.float32)
+        if HAS_ZEROS:
+            zp = tl.load(ZP_ptr + rn * NUM_GROUPS + g, mask=nm, other=0.0).to(tl.float32)
+            w_lo = (lo * sc[:, None] + zp[:, None]).to(x.dtype)
+            w_hi = (hi * sc[:, None] + zp[:, None]).to(x.dtype)
+        else:
+            w_lo = ((lo - 8.0) * sc[:, None]).to(x.dtype)
+            w_hi = ((hi - 8.0) * sc[:, None]).to(x.dtype)
+        w = tl.interleave(w_lo, w_hi)
+        acc = tl.dot(x, tl.trans(w), acc)
+    if HAS_BIAS:
+        b = tl.load(BIAS_ptr + rn, mask=nm, other=0.0).to(tl.float32)
+        acc = acc + b[None, :]
+    tl.store(Y_ptr + rm[:, None] * N + rn[None, :], acc.to(Y_ptr.dtype.element_ty), mask=mm[:, None] & nm[None, :])
+
+
 def w4a16_int4_linear(
     x: torch.Tensor,
     w_packed: torch.Tensor,
@@ -614,7 +780,7 @@ def w4a16_int4_linear(
     group_size: int = 128,
     bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """W4A16 INT4 group-wise linear (4x smaller weights, fast Triton decode GEMV on mp_22)."""
+    """W4A16 INT4 group-wise linear (4x smaller weights; C++ sub-warp GEMV for M=1..8, WMMA Triton for M=9..64)."""
     orig_shape = x.shape
     K = orig_shape[-1]
     N = w_packed.shape[0]
@@ -644,6 +810,28 @@ def w4a16_int4_linear(
             N, K, sc_c.shape[1], int(group_size),
             HAS_ZEROS=has_z, HAS_BIAS=has_b, BLOCK_N=bn, BLOCK_K2=bk2,
             num_warps=2,
+        )
+        return y.view(*orig_shape[:-1], N)
+    if (
+        x.device.type == "musa"
+        and 9 <= M <= 64
+        and group_size >= 64
+        and (group_size % 64 == 0)
+        and (K % 2 == 0)
+        and x.dtype in (torch.bfloat16, torch.float16)
+    ):
+        wp_c = w_packed.contiguous()
+        sc_c = scales.contiguous()
+        has_z = zeros is not None
+        has_b = bias is not None
+        y = torch.empty((M, N), device=x.device, dtype=x.dtype)
+        bm = 16 if M <= 16 else 32
+        _w4a16_int4_wmma_kernel[(triton.cdiv(N, 64), triton.cdiv(M, bm))](
+            x2d, wp_c, sc_c, zeros.contiguous() if has_z else sc_c,
+            bias.contiguous() if has_b else y, y,
+            M, N, K, sc_c.shape[1], int(group_size),
+            HAS_ZEROS=has_z, HAS_BIAS=has_b, BLOCK_M=bm, BLOCK_N=64, BLOCK_K=64,
+            num_warps=2, num_stages=2, en_wmma=True,
         )
         return y.view(*orig_shape[:-1], N)
     w = _dequant_int4_weight(w_packed, scales, zeros, group_size, x.dtype)

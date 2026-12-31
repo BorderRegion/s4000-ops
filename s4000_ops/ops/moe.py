@@ -290,6 +290,146 @@ class _GroupedMMFn(torch.autograd.Function):
         return da, db, None
 
 
+@triton.jit
+def _moe_pad_to_bmm_kernel(
+    SRC_ptr,
+    OFFS_ptr,
+    DST_ptr,
+    stride_s,
+    stride_de,
+    stride_dr,
+    D,
+    BLOCK_D: tl.constexpr,
+):
+    e = tl.program_id(0)
+    r = tl.program_id(1)
+    end = tl.load(OFFS_ptr + e).to(tl.int64)
+    prev_val = tl.load(OFFS_ptr + tl.maximum(e - 1, 0)).to(tl.int64)
+    start = tl.where(e > 0, prev_val, 0)
+    cnt = end - start
+    dst_row = DST_ptr + e * stride_de + r * stride_dr
+    if r < cnt:
+        src_row = SRC_ptr + (start + r) * stride_s
+        for c0 in range(0, D, BLOCK_D):
+            cols = c0 + tl.arange(0, BLOCK_D)
+            m = cols < D
+            v = tl.load(src_row + cols, mask=m, other=0.0)
+            tl.store(dst_row + cols, v, mask=m)
+    else:
+        z = tl.zeros((BLOCK_D,), dtype=DST_ptr.dtype.element_ty)
+        for c0 in range(0, D, BLOCK_D):
+            cols = c0 + tl.arange(0, BLOCK_D)
+            tl.store(dst_row + cols, z, mask=cols < D)
+
+
+@triton.jit
+def _moe_unpad_from_bmm_kernel(
+    SRC_ptr,
+    OFFS_ptr,
+    BIAS_ptr,
+    DST_ptr,
+    stride_se,
+    stride_sr,
+    stride_d,
+    stride_b,
+    D,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    e = tl.program_id(0)
+    r = tl.program_id(1)
+    end = tl.load(OFFS_ptr + e).to(tl.int64)
+    prev_val = tl.load(OFFS_ptr + tl.maximum(e - 1, 0)).to(tl.int64)
+    start = tl.where(e > 0, prev_val, 0)
+    if r >= (end - start):
+        return
+    src_row = SRC_ptr + e * stride_se + r * stride_sr
+    dst_row = DST_ptr + (start + r) * stride_d
+    bias_row = BIAS_ptr + e * stride_b
+    for c0 in range(0, D, BLOCK_D):
+        cols = c0 + tl.arange(0, BLOCK_D)
+        m = cols < D
+        v = tl.load(src_row + cols, mask=m, other=0.0)
+        if HAS_BIAS:
+            b = tl.load(bias_row + cols, mask=m, other=0.0)
+            v = (v.to(tl.float32) + b.to(tl.float32)).to(DST_ptr.dtype.element_ty)
+        tl.store(dst_row + cols, v, mask=m)
+
+
+def _pad_to_bmm(src: torch.Tensor, offs: torch.Tensor, E: int, max_c: int) -> torch.Tensor:
+    D = src.shape[1]
+    src_c = src.contiguous()
+    dst = torch.empty((E, max_c, D), device=src.device, dtype=src.dtype)
+    bd = min(2048, max(128, triton.next_power_of_2(D)))
+    _moe_pad_to_bmm_kernel[(E, max_c)](
+        src_c, offs, dst,
+        src_c.stride(0), dst.stride(0), dst.stride(1),
+        D, BLOCK_D=bd, num_warps=pick_num_warps(bd),
+    )
+    return dst
+
+
+def _unpad_from_bmm(
+    padded: torch.Tensor,
+    offs: torch.Tensor,
+    T: int,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    E, max_c, D = padded.shape
+    p_c = padded.contiguous()
+    dst = torch.empty((T, D), device=padded.device, dtype=padded.dtype)
+    has_b = bias is not None
+    b_c = bias.contiguous() if has_b else dst
+    bd = min(2048, max(128, triton.next_power_of_2(D)))
+    _moe_unpad_from_bmm_kernel[(E, max_c)](
+        p_c, offs, b_c, dst,
+        p_c.stride(0), p_c.stride(1), dst.stride(0),
+        b_c.stride(0) if has_b else 0,
+        D, HAS_BIAS=has_b, BLOCK_D=bd, num_warps=pick_num_warps(bd),
+    )
+    return dst
+
+
+class _GroupedMMPaddedBmmFn(torch.autograd.Function):
+    """Single-launch Triton pad -> torch.bmm -> single-launch Triton unpad (+ optional bias) with exact bwd."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        mat_a: torch.Tensor,
+        mat_b: torch.Tensor,
+        offs: torch.Tensor,
+        bias: Optional[torch.Tensor],
+        max_c: int,
+    ):
+        T, K = mat_a.shape
+        E, _, N = mat_b.shape
+        offs_c = offs.to(torch.int32).contiguous()
+        padded_a = _pad_to_bmm(mat_a, offs_c, E, max_c)
+        padded_out = torch.bmm(padded_a, mat_b)
+        out = _unpad_from_bmm(padded_out, offs_c, T, bias=bias)
+        ctx.save_for_backward(padded_a, mat_b, offs_c)
+        ctx.meta = (T, E, max_c, bias is not None, bias.dtype if bias is not None else mat_a.dtype)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        padded_a, mat_b, offs_c = ctx.saved_tensors
+        T, E, max_c, has_bias, bias_dtype = ctx.meta
+        padded_go = _pad_to_bmm(grad_out, offs_c, E, max_c)
+        da = None
+        if ctx.needs_input_grad[0]:
+            padded_da = torch.bmm(padded_go, mat_b.transpose(1, 2))
+            da = _unpad_from_bmm(padded_da, offs_c, T, bias=None)
+        db = None
+        if ctx.needs_input_grad[1]:
+            db = torch.bmm(padded_a.transpose(1, 2), padded_go)
+        dbias = None
+        if has_bias and ctx.needs_input_grad[3]:
+            dbias = padded_go.float().sum(dim=1).to(bias_dtype)
+        return da, db, None, dbias, None
+
+
 def grouped_mm(
     mat_a: torch.Tensor,
     mat_b: torch.Tensor,
@@ -299,9 +439,9 @@ def grouped_mm(
 ) -> torch.Tensor:
     """Fast Grouped GEMM for MoE (mat_a [T, K], mat_b [E, K, N], offs [E]).
 
-    Achieves 2.2x speedup (E=8: 47 TFLOPS) to 11.8x speedup (E=64: 20.1 TFLOPS) over
-    F.grouped_mm on MTT S4000 via batched GEMM (torch.bmm) for balanced or moderately skewed
-    groups, with exact native autograd backward and loop fallback for extreme skew.
+    Achieves 1.7x-11.8x speedup over F.grouped_mm on MTT S4000 via zero-copy torch.bmm
+    (uniform groups) or single-launch Triton pad/unpad + torch.bmm (skewed groups), with
+    exact native autograd backward and loop fallback for extreme skew.
     """
     if offs is None:
         out = torch.bmm(mat_a, mat_b)
@@ -318,36 +458,35 @@ def grouped_mm(
         counts.append(max(0, cur - prev))
         prev = cur
     max_c = max(counts, default=0)
+    total_covered = offs_cpu[-1] if offs_cpu else 0
 
-    # Fast path 1: perfectly uniform groups -> zero-copy torch.bmm (2.2x-11.8x faster + native bwd!).
+    bias_applied = False
+    # Fast path 1: perfectly uniform groups -> zero-copy torch.bmm (no pad/unpad needed!).
     if max_c > 0 and all(c == max_c for c in counts) and E * max_c == T:
-        out = torch.bmm(mat_a.contiguous().view(E, max_c, K), mat_b).view(T, N)
-    # Fast path 2: moderately skewed groups -> pad to max_c & run 1 single torch.bmm!
-    elif max_c > 0 and E >= 4 and (E * max_c <= 3 * max(T, 1)):
-        # Build gather indices on CPU (tiny E) so autograd scatters exact grads back to mat_a.
-        padded_a = mat_a.new_zeros((E, max_c, K))
-        starts = []
-        p = 0
-        for e, c in enumerate(counts):
-            if c > 0:
-                padded_a[e, :c] = mat_a[p : p + c]
-            starts.append(p)
-            p += c
-        padded_out = torch.bmm(padded_a, mat_b)
-        segs = [padded_out[e, :c] for e, c in enumerate(counts) if c > 0]
-        out = torch.cat(segs, dim=0) if segs else mat_a.new_empty((0, N))
+        out = torch.bmm(mat_a.contiguous().view(E, max_c, K), mat_b)
+        if bias is not None:
+            out = out + bias.unsqueeze(1)
+            bias_applied = True
+        out = out.view(T, N)
+    # Fast path 2: skewed groups -> single-launch Triton pad + 1 torch.bmm + single-launch Triton unpad!
+    elif (
+        mat_a.device.type == "musa"
+        and max_c > 0
+        and total_covered == T
+        and E >= 4
+        and (E * max_c <= 4 * max(T, 1))
+    ):
+        out = _GroupedMMPaddedBmmFn.apply(mat_a, mat_b, offs, bias, max_c)
+        bias_applied = True
     else:
         out = _GroupedMMFn.apply(mat_a, mat_b, offs)
 
-    if bias is not None:
-        if max_c > 0 and all(c == max_c for c in counts) and E * max_c == T:
-            out = (out.view(E, max_c, N) + bias.unsqueeze(1)).view(T, N)
-        else:
-            prev = 0
-            for e, cur in enumerate(offs_cpu):
-                if cur > prev:
-                    out[prev:cur].add_(bias[e])
-                prev = cur
+    if bias is not None and not bias_applied:
+        prev = 0
+        for e, cur in enumerate(offs_cpu):
+            if cur > prev:
+                out[prev:cur] = out[prev:cur] + bias[e]
+            prev = cur
     if out_dtype is not None and out.dtype != out_dtype:
         out = out.to(out_dtype)
     return out

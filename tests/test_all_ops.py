@@ -657,3 +657,183 @@ def test_varlen_paged_attention_mp22():
         refs.append(r)
         q_off += l
     _check(out, torch.cat(refs, dim=0), torch.bfloat16, tag="varlen_paged_attn")
+
+
+@pytest.mark.parametrize(
+    "B,Hq,Hkv,Sk,Dq,Dv,win,dt,ns",
+    [
+        (1, 32, 8, 1024, 128, 128, None, torch.bfloat16, None),
+        (8, 32, 8, 512, 128, 128, None, torch.bfloat16, None),
+        (2, 14, 2, 512, 128, 128, None, torch.bfloat16, None),      # non-pow2 GQA=7
+        (2, 16, 4, 512, 64, 64, None, torch.float16, None),         # fp16 D=64
+        (2, 16, 4, 512, 192, 128, None, torch.bfloat16, None),      # MLA decode Dq!=Dv
+        (2, 16, 4, 512, 128, 128, 128, torch.bfloat16, None),       # sliding window
+        (1, 16, 4, 100, 128, 128, None, torch.bfloat16, 16),        # empty splits guard (no NaN)
+    ],
+)
+def test_flash_decode_gqa_wmma_variants(B, Hq, Hkv, Sk, Dq, Dv, win, dt, ns):
+    torch.manual_seed(28)
+    q = torch.randn(B, Hq, 1, Dq) * 1.0
+    k = torch.randn(B, Hkv, Sk, Dq) * 1.0
+    v = torch.randn(B, Hkv, Sk, Dv) * 0.5
+    gqa = Hq // Hkv
+    k_exp = k.unsqueeze(2).expand(B, Hkv, gqa, Sk, Dq).reshape(B, Hq, Sk, Dq)
+    v_exp = v.unsqueeze(2).expand(B, Hkv, gqa, Sk, Dv).reshape(B, Hq, Sk, Dv)
+    sc = Dq ** -0.5
+    scores = torch.matmul(q.double(), k_exp.double().transpose(-1, -2)) * sc
+    if win is not None and win < Sk:
+        scores[..., : Sk - win] = -float("inf")
+    ref = torch.matmul(torch.softmax(scores, dim=-1), v_exp.double())
+    out = s4000_ops.flash_decode_gqa(
+        q.to(DEVICE, dt), k.to(DEVICE, dt), v.to(DEVICE, dt),
+        window_size=win, num_splits=ns,
+    )
+    _check(out, ref, dt, tag=f"fd_gqa_b{B}_h{Hq}_{Hkv}_s{Sk}_d{Dq}_{Dv}_w{win}_ns{ns}")
+
+
+@pytest.mark.parametrize("interleaved", [False, True])
+@pytest.mark.parametrize("D", [64, 72, 192])
+def test_rope_bhsd_nonpow2_and_batched_cos(interleaved, D):
+    torch.manual_seed(29)
+    B, H, S = 2, 6, 53  # non-multiple-of-32 S
+    cos = torch.randn(B, S, D // 2)
+    sin = torch.randn(B, S, D // 2)
+    xc = torch.randn(B, H, S, D)
+    wc = torch.randn(D)
+    go = torch.randn_like(xc) * 0.1
+
+    # RoPE bhsd fwd + bwd
+    x0 = xc.clone().requires_grad_(True)
+    y0 = s4000_ops.ops.rope._rope_eager(x0, cos, sin, interleaved, False)
+    y0.backward(go)
+    xm = xc.to(DEVICE, torch.bfloat16).detach().requires_grad_(True)
+    ym = s4000_ops.apply_rope(
+        xm, cos.to(DEVICE, torch.bfloat16), sin.to(DEVICE, torch.bfloat16),
+        interleaved=interleaved, layout="bhsd",
+    )
+    ym.backward(go.to(DEVICE, torch.bfloat16))
+    _check(ym, y0, torch.bfloat16, tag=f"rope_bhsd_d{D}_i{interleaved}_y")
+    _check(xm.grad, x0.grad, torch.bfloat16, is_bwd=True, tag=f"rope_bhsd_d{D}_i{interleaved}_dx")
+
+    # QK-Norm + RoPE bhsd fwd + bwd (including non-pow2 D=72, 192)
+    x0, w0 = xc.clone().requires_grad_(True), wc.clone().requires_grad_(True)
+    n0 = x0 * torch.rsqrt(x0.pow(2).mean(-1, keepdim=True) + 1e-6) * w0
+    y0 = s4000_ops.ops.rope._rope_eager(n0, cos, sin, interleaved, False)
+    y0.backward(go)
+    xm = xc.to(DEVICE, torch.bfloat16).detach().requires_grad_(True)
+    wm = wc.to(DEVICE, torch.bfloat16).detach().requires_grad_(True)
+    qm, _ = s4000_ops.qk_norm_rope(
+        xm, xm.detach().clone(), wm, wm.detach().clone(),
+        cos.to(DEVICE), sin.to(DEVICE), eps=1e-6, interleaved=interleaved, layout="bhsd",
+    )
+    qm.backward(go.to(DEVICE, torch.bfloat16))
+    _check(qm, y0, torch.bfloat16, tag=f"qknr_bhsd_d{D}_i{interleaved}_y")
+    _check(xm.grad, x0.grad, torch.bfloat16, is_bwd=True, tag=f"qknr_bhsd_d{D}_i{interleaved}_dx")
+    _check(wm.grad, w0.grad, torch.bfloat16, is_bwd=True, tag=f"qknr_bhsd_d{D}_i{interleaved}_dw")
+
+
+def test_grouped_mm_skewed_e64_triton_pad_unpad():
+    torch.manual_seed(30)
+    E, K, N = 64, 128, 192
+    # Skewed distribution with multiple empty experts and max_c ~ 38 (E*max_c <= 4*T)
+    counts = [0 if (i % 11 == 0) else (5 + (i * 7) % 34) for i in range(E)]
+    T = sum(counts)
+    offs = torch.tensor(counts, dtype=torch.int32).cumsum(0).to(torch.int32)
+    ac = torch.randn(T, K) * 0.1
+    bc = torch.randn(E, K, N) * 0.1
+    bic = torch.randn(E, N) * 0.05
+    go = torch.randn(T, N) * 0.1
+
+    a0, b0, bi0 = ac.clone().requires_grad_(True), bc.clone().requires_grad_(True), bic.clone().requires_grad_(True)
+    segs = []
+    p = 0
+    for e, c in enumerate(counts):
+        if c > 0:
+            segs.append(torch.mm(a0[p : p + c], b0[e]) + bi0[e])
+        p += c
+    y0 = torch.cat(segs, dim=0)
+    y0.backward(go)
+
+    am = ac.to(DEVICE, torch.bfloat16).detach().requires_grad_(True)
+    bm = bc.to(DEVICE, torch.bfloat16).detach().requires_grad_(True)
+    bim = bic.to(DEVICE, torch.bfloat16).detach().requires_grad_(True)
+    ym = s4000_ops.grouped_mm(am, bm, offs=offs.to(DEVICE), bias=bim)
+    ym.backward(go.to(DEVICE, torch.bfloat16))
+    _check(ym, y0, torch.bfloat16, tag="gmm_skewed_e64_y")
+    _check(am.grad, a0.grad, torch.bfloat16, is_bwd=True, tag="gmm_skewed_e64_da")
+    _check(bm.grad, b0.grad, torch.bfloat16, is_bwd=True, tag="gmm_skewed_e64_db")
+    _check(bim.grad, bi0.grad, torch.bfloat16, is_bwd=True, tag="gmm_skewed_e64_dbi")
+
+
+@pytest.mark.parametrize("shape", [(128, 16, 128), (128, 48, 128), (128, 15, 128), (256, 33, 256), (256, 256, 256)])
+@pytest.mark.parametrize("out_dt", [torch.bfloat16, torch.float16, torch.float32])
+def test_int8_imma_edge_k_and_dtypes(shape, out_dt):
+    torch.manual_seed(31)
+    M, K, N = shape
+    a = torch.randint(-64, 64, (M, K), dtype=torch.int8)
+    b = torch.randint(-64, 64, (N, K), dtype=torch.int8)
+    ref = torch.mm(a.float(), b.float().t()).to(torch.int32)
+    out = s4000_ops.int8_mm(a.to(DEVICE), b.to(DEVICE).t())
+    assert torch.equal(out.cpu(), ref), f"int8_mm mismatch for {shape}"
+
+    x = torch.randn(M, K) * 0.2
+    w = torch.randn(N, K) * 0.2
+    bias = torch.randn(N) * 0.05
+    xq, xs = s4000_ops.quantize_int8_per_row(x.to(DEVICE, out_dt))
+    wq, ws = s4000_ops.quantize_int8_per_row(w.to(DEVICE, out_dt))
+    y = s4000_ops.int8_w8a8_linear(
+        x.to(DEVICE, out_dt), wq, ws, bias=bias.to(DEVICE, out_dt),
+        x_q=xq, x_scale=xs, out_dtype=out_dt,
+    )
+    # Exact quantized epilogue reference
+    ref_q = torch.mm(xq.cpu().float(), wq.cpu().float().t()) * xs.cpu().float().unsqueeze(1) * ws.cpu().float().unsqueeze(0) + bias.float()
+    _check(y, ref_q, out_dt, tag=f"w8a8_edge_{shape}_{out_dt}")
+    # Also verify high cosine similarity vs unquantized FP32 linear (both with & without bias!)
+    y_e2e = s4000_ops.int8_w8a8_linear(
+        x.to(DEVICE, out_dt), wq, ws, bias=bias.to(DEVICE, out_dt), out_dtype=out_dt,
+    )
+    ref_fp = F.linear(x, w, bias)
+    cos = float(F.cosine_similarity(y_e2e.cpu().float().reshape(1, -1), ref_fp.float().reshape(1, -1)).item())
+    assert cos > 0.999, f"w8a8_e2e cosine too low: {cos}"
+
+    y_nb = s4000_ops.int8_w8a8_linear(
+        x.to(DEVICE, out_dt), wq, ws, bias=None, x_q=xq, x_scale=xs, out_dtype=out_dt,
+    )
+    ref_q_nb = torch.mm(xq.cpu().float(), wq.cpu().float().t()) * xs.cpu().float().unsqueeze(1) * ws.cpu().float().unsqueeze(0)
+    _check(y_nb, ref_q_nb, out_dt, tag=f"w8a8_nobias_{shape}_{out_dt}")
+
+
+@pytest.mark.parametrize("dt", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("M,gs,sym", [(1, 128, True), (1, 64, False), (5, 128, False), (8, 128, True)])
+def test_w4a16_int4_subwarp_all_dtypes(dt, M, gs, sym):
+    torch.manual_seed(32)
+    K, N = 512, 384
+    x = torch.randn(M, K) * 0.2
+    w = torch.randn(N, K) * 0.2
+    bias = torch.randn(N) * 0.05
+    wp, sc, zr = s4000_ops.quantize_int4_groupwise(w.to(DEVICE, dt), group_size=gs, symmetric=sym)
+    y = s4000_ops.w4a16_int4_linear(x.to(DEVICE, dt), wp, sc, zr, group_size=gs, bias=bias.to(DEVICE, dt))
+    w_dq = s4000_ops.ops.quant._dequant_int4_weight(wp, sc, zr, gs, torch.float32).cpu()
+    _check(y, F.linear(x, w_dq, bias), dt, tag=f"w4a16_subwarp_{dt}_m{M}_g{gs}_s{sym}")
+
+
+@pytest.mark.parametrize("M", [1, 5, 8, 16, 24])
+def test_w8a16_multi_row_decode(M):
+    torch.manual_seed(33)
+    K, N = 512, 384
+    x = torch.randn(M, K) * 0.2
+    w = torch.randn(N, K) * 0.2
+    bias = torch.randn(N) * 0.05
+    wq, ws = s4000_ops.quantize_int8_per_row(w.to(DEVICE, torch.bfloat16))
+    y_i8 = s4000_ops.w8a16_int8_linear(x.to(DEVICE, torch.bfloat16), wq, ws, bias=bias.to(DEVICE, torch.bfloat16))
+    _check(y_i8, F.linear(x, w, bias), torch.bfloat16, tag=f"w8a16_i8_m{M}")
+    for fp8_dt in [torch.float8_e4m3fn, torch.float8_e5m2]:
+        wf8 = w.to(fp8_dt).to(DEVICE)
+        ws8 = torch.ones(N, device=DEVICE, dtype=torch.float32)
+        y_f8 = s4000_ops.w8a16_fp8_linear(x.to(DEVICE, torch.bfloat16), wf8, ws8, bias=bias.to(DEVICE, torch.bfloat16))
+        _check(y_f8, F.linear(x, w.to(fp8_dt).float(), bias), torch.bfloat16, tag=f"w8a16_{fp8_dt}_m{M}")
+    for sym in [True, False]:
+        wp, sc, zr = s4000_ops.quantize_int4_groupwise(w.to(DEVICE, torch.bfloat16), group_size=128, symmetric=sym)
+        y_i4 = s4000_ops.w4a16_int4_linear(x.to(DEVICE, torch.bfloat16), wp, sc, zr, group_size=128, bias=bias.to(DEVICE, torch.bfloat16))
+        w_dq = s4000_ops.ops.quant._dequant_int4_weight(wp, sc, zr, 128, torch.float32).cpu()
+        _check(y_i4, F.linear(x, w_dq, bias), torch.bfloat16, tag=f"w4a16_m{M}_sym{sym}")

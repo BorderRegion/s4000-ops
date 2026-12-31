@@ -159,6 +159,21 @@ def main():
         ))
         del ga, gb
 
+    # Skewed MoE E=64 (Triton pad/unpad + bmm vs F.grouped_mm)
+    E_sk, K_sk, N_sk = 64, 2048, 1024
+    counts_sk = [0 if (i % 13 == 0) else (12 + (i * 11) % 48) for i in range(E_sk)]
+    T_sk = sum(counts_sk)
+    ga_sk = torch.randn(T_sk, K_sk, device=DEVICE, dtype=torch.bfloat16) * 0.1
+    gb_sk = torch.randn(E_sk, K_sk, N_sk, device=DEVICE, dtype=torch.bfloat16) * 0.1
+    offs_sk = torch.tensor(counts_sk, device=DEVICE, dtype=torch.int32).cumsum(0).to(torch.int32)
+    rows.append(show(
+        f"grouped_mm E64 skewed T{T_sk}",
+        bench_ms(lambda: F.grouped_mm(ga_sk, gb_sk, offs=offs_sk), warmup=3, iters=15),
+        bench_ms(lambda: s4000_ops.grouped_mm(ga_sk, gb_sk, offs=offs_sk), warmup=3, iters=15),
+        lambda ms, fl=2.0*T_sk*K_sk*N_sk: f"{fl/(ms*1e9):.2f}TFLOPS",
+    ))
+    del ga_sk, gb_sk, offs_sk
+
     # MLA V-pad vs tiled online attention
     for Dq, Dv, S, B, H in [(192, 128, 1024, 2, 16), (576, 512, 512, 1, 8)]:
         qm = torch.randn(B, H, S, Dq, device=DEVICE, dtype=torch.bfloat16) * 0.2
@@ -189,7 +204,7 @@ def main():
     ))
     del ps1, ps2, opt1, opt2
 
-    # 7. Quantization: INT8 W8A8 IMMA (vs torch._int_mm!) & W8A16 & W4A16 decode (vs bf16 F.linear!)
+    # 7. Quantization: INT8 W8A8 IMMA (vs torch._int_mm & vs bf16 F.linear!) & W8A16 & W4A16 decode
     M, K, N = 2048, 4096, 4096
     ai = torch.randint(-64, 64, (M, K), dtype=torch.int8, device=DEVICE)
     bi = torch.randint(-64, 64, (N, K), dtype=torch.int8, device=DEVICE).t()
@@ -200,6 +215,17 @@ def main():
         lambda ms: f"{2.0*M*K*N/(ms*1e9):.2f}TOPS",
     ))
     del ai, bi
+
+    xm = torch.randn(M, K, device=DEVICE, dtype=torch.bfloat16) * 0.1
+    wm = torch.randn(N, K, device=DEVICE, dtype=torch.bfloat16) * 0.05
+    wq_m, ws_m = s4000_ops.quantize_int8_per_row(wm)
+    rows.append(show(
+        "int8_w8a8_linear 2048x4096x4096",
+        bench_ms(lambda: F.linear(xm, wm), warmup=3, iters=15),
+        bench_ms(lambda: s4000_ops.int8_w8a8_linear(xm, wq_m, ws_m), warmup=3, iters=15),
+        lambda ms: f"{2.0*M*K*N/(ms*1e9):.2f}TFLOPS",
+    ))
+    del xm, wm, wq_m, ws_m
 
     x1 = torch.randn(1, 4096, device=DEVICE, dtype=torch.bfloat16)
     w_bf16 = torch.randn(11008, 4096, device=DEVICE, dtype=torch.bfloat16) * 0.05
@@ -224,6 +250,20 @@ def main():
         "w4a16_int4 decode 1x4096x11008",
         bf16_ms,
         bench_ms(lambda: s4000_ops.w4a16_int4_linear(x1, wp_i4, sc_i4, group_size=128), warmup=5, iters=20),
+        lambda ms: f"{(11008*4096*2)/1e9/(ms/1e3):.0f}eqGB/s",
+    ))
+    x8 = torch.randn(8, 4096, device=DEVICE, dtype=torch.bfloat16)
+    bf16_ms8 = bench_ms(lambda: F.linear(x8, w_bf16), warmup=5, iters=20)
+    rows.append(show(
+        "w8a16_int8 decode 8x4096x11008",
+        bf16_ms8,
+        bench_ms(lambda: s4000_ops.w8a16_int8_linear(x8, wq_i8, ws_i8), warmup=5, iters=20),
+        lambda ms: f"{(11008*4096*2)/1e9/(ms/1e3):.0f}eqGB/s",
+    ))
+    rows.append(show(
+        "w4a16_int4 decode 8x4096x11008",
+        bf16_ms8,
+        bench_ms(lambda: s4000_ops.w4a16_int4_linear(x8, wp_i4, sc_i4, group_size=128), warmup=5, iters=20),
         lambda ms: f"{(11008*4096*2)/1e9/(ms/1e3):.0f}eqGB/s",
     ))
 
