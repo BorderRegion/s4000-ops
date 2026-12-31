@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.venv/
+
+# Native build / Triton caches
+*.so
+*.o
+*.mubin
+*.cubin
+torch_ext/
+triton_cache/
+
+# Local benchmark outputs (keep README numbers curated)
+bench_ops_results.json
+p0_report.json
+*.log
+
+# OS / editor
+.DS_Store
+*.swp
+.env
