@@ -764,6 +764,12 @@ def varlen_paged_attention(
     )
     fn = getattr(getattr(torch.ops, "_MUSA_FLASH_ATTN", None), "mp22_flash_attn_varlen_func", None)
     if fn is None:
+        try:
+            import flash_attn  # noqa: F401
+        except Exception:
+            pass
+        fn = getattr(getattr(torch.ops, "_MUSA_FLASH_ATTN", None), "mp22_flash_attn_varlen_func", None)
+    if fn is None:
         raise RuntimeError("torch.ops._MUSA_FLASH_ATTN.mp22_flash_attn_varlen_func is unavailable")
     fn(
         q, k_cache, v_cache, out, lse,

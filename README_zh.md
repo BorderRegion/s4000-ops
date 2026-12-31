@@ -7,7 +7,7 @@
 [![Version](https://img.shields.io/badge/version-0.3.0-blue.svg)](CHANGELOG.md)
 [![Target](https://img.shields.io/badge/MUSA-MTT%20S4000%20(mp__22)-0D9488.svg)](#)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.11%20%2B%20torch__musa-EE4C2C.svg)](#安装)
-[![Tests](https://img.shields.io/badge/tests-111%20passed-059669.svg)](tests/test_all_ops.py)
+[![Tests](https://img.shields.io/badge/tests-112%20passed-059669.svg)](tests/)
 [![License](https://img.shields.io/badge/License-MITNC--1.1-4F46E5.svg)](LICENSE)
 
 [English](README.md) | **简体中文**
@@ -20,9 +20,9 @@
 
 ## 性能一览
 
-![s4000-ops v0.3.0 Benchmarks](assets/benchmarks.png)
+![s4000-ops v0.3.0 Benchmarks](docs/benchmarks.png)
 
-> 实测环境：单卡 MTT S4000（48 GB, 56 MPs）、MUSA Toolkit `5.2.0`、`torch 2.11.0`、`torch_musa 2.11.0`、`triton 3.2.0`。所有算子均通过 CPU FP32/FP64 严格精度与反向梯度校验（`111/111` 项通过）。完整测试数据与硬件实测上限见 [docs/benchmarks.md](docs/benchmarks.md)。
+> 实测环境：单卡 MTT S4000（48 GB, 56 MPs）、MUSA Toolkit `5.2.0`、`torch 2.11.0`、`torch_musa 2.11.0`、`triton 3.2.0`。所有算子均通过 CPU FP32/FP64 严格精度与反向梯度校验（`112/112` 项通过）。完整测试数据与硬件实测上限见 [docs/benchmarks.md](docs/benchmarks.md)。
 
 ## 核心修复与能力
 
@@ -79,18 +79,17 @@ s4000_ops.patch_diffusers()
 
 ```text
 s4000-ops/
-├── s4000_ops/          # 核心包（Triton 算子、MUSA C++ csrc/、补丁层与生态适配）
-├── tests/              # CPU FP32/FP64 前反向严格校验套件（111 项测试）
+├── s4000_ops/          # 核心包（Triton ops/、原生 MUSA csrc/、patch.py、adapters.py）
+├── tests/              # 模块化 CPU FP32/FP64 前反向严格校验套件（112 项测试）
 ├── benchmarks/         # 微基准、端到端 LLM/MoE/DiT 基准与图表生成脚本
-├── examples/           # 一键补丁与低比特解码最小可运行示例
-├── docs/               # 完整基准明细表与硬件实测报告
-└── assets/             # 汇总性能图表
+├── examples/           # 一键补丁与低比特解码最小示例
+└── docs/               # 汇总性能图（benchmarks.png）与完整明细表（benchmarks.md）
 ```
 
 ## 验证与基准
 
 ```bash
-pytest -v tests/test_all_ops.py
+pytest
 python benchmarks/bench_ops.py
 python benchmarks/bench_e2e.py
 ```

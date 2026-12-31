@@ -7,7 +7,7 @@
 [![Version](https://img.shields.io/badge/version-0.3.0-blue.svg)](CHANGELOG.md)
 [![Target](https://img.shields.io/badge/MUSA-MTT%20S4000%20(mp__22)-0D9488.svg)](#)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.11%20%2B%20torch__musa-EE4C2C.svg)](#install)
-[![Tests](https://img.shields.io/badge/tests-111%20passed-059669.svg)](tests/test_all_ops.py)
+[![Tests](https://img.shields.io/badge/tests-112%20passed-059669.svg)](tests/)
 [![License](https://img.shields.io/badge/License-MITNC--1.1-4F46E5.svg)](LICENSE)
 
 **English** | [简体中文](README_zh.md)
@@ -20,9 +20,9 @@
 
 ## Performance Overview
 
-![s4000-ops v0.3.0 Benchmarks](assets/benchmarks.png)
+![s4000-ops v0.3.0 Benchmarks](docs/benchmarks.png)
 
-> Measured on 1× MTT S4000 (48 GB, 56 MPs), MUSA Toolkit `5.2.0`, `torch 2.11.0`, `torch_musa 2.11.0`, `triton 3.2.0`. All operators verified against CPU FP32/FP64 references (`111/111` tests). Full tables and hardware ceilings are in [docs/benchmarks.md](docs/benchmarks.md).
+> Measured on 1× MTT S4000 (48 GB, 56 MPs), MUSA Toolkit `5.2.0`, `torch 2.11.0`, `torch_musa 2.11.0`, `triton 3.2.0`. All operators verified against CPU FP32/FP64 references (`112/112` tests). Full tables and hardware ceilings are in [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Key Fixes & Capabilities
 
@@ -80,18 +80,17 @@ See runnable examples in [examples/quickstart_patch.py](examples/quickstart_patc
 
 ```text
 s4000-ops/
-├── s4000_ops/          # Core package (Triton ops, MUSA C++ csrc/, patch layer, adapters)
-├── tests/              # Strict CPU FP32/FP64 forward & backward gradcheck suite (111 tests)
+├── s4000_ops/          # Core package (Triton ops/, native MUSA csrc/, patch.py, adapters.py)
+├── tests/              # Modular CPU FP32/FP64 forward & backward gradcheck suite (112 tests)
 ├── benchmarks/         # Micro-benchmarks, E2E LLM/MoE/DiT benchmarks, chart generator
-├── examples/           # Minimal patch & quantized decode usage scripts
-├── docs/               # Full benchmark tables & hardware characterization
-└── assets/             # Summary benchmark chart
+├── examples/           # Minimal patch & quantized decode scripts
+└── docs/               # Summary chart (benchmarks.png) & detailed tables (benchmarks.md)
 ```
 
 ## Verification
 
 ```bash
-pytest -v tests/test_all_ops.py
+pytest
 python benchmarks/bench_ops.py
 python benchmarks/bench_e2e.py
 ```

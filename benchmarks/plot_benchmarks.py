@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the concise s4000-ops benchmark summary figure (assets/benchmarks.png).
+"""Generate the concise s4000-ops benchmark summary figure (docs/benchmarks.png).
 
 Uses Pillow with 2x supersampling for crisp typography and zero heavyweight plotting dependencies.
 """
@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from PIL import Image, ImageDraw, ImageFont
 
-OUT_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", "benchmarks.png")
+OUT_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "docs", "benchmarks.png")
 
 FONT_BOLD_CANDIDATES = [
     "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
@@ -75,7 +75,7 @@ def build_chart(out_path: str = OUT_PATH) -> None:
     d.text((pad, 20 * S), "s4000-ops v0.3.0  —  MTT S4000 (mp_22) Benchmarks", font=f_title, fill=C_TEXT)
     d.text(
         (pad, 56 * S),
-        "Single-GPU MTT S4000 (48 GB, 56 MPs)  |  PyTorch 2.11 + torch_musa  |  BF16 unless noted  |  111/111 tests passed",
+        "Single-GPU MTT S4000 (48 GB, 56 MPs)  |  PyTorch 2.11 + torch_musa  |  BF16 unless noted  |  112/112 tests passed",
         font=f_sub,
         fill=C_MUTED,
     )

@@ -11,8 +11,8 @@ All notable changes to `s4000-ops` are documented in this file.
 - Contiguous `bhsd` RoPE and QK-Norm+RoPE Triton kernels with zero-overhead inference fast path (`rope_1d` **9.69× / 504 GB/s**, `qk_norm_rope` **7.88×**).
 - Single-launch Triton pad/unpad autograd `Function` for skewed MoE `grouped_mm` (**4.39×** on skewed `E=64` with empty experts and fused bias).
 - Sync-free GPU-resident `cross_entropy` (`BLOCK_V=4096, num_warps=2`: **1.54×–3.14×** across 32K/128K/152K vocab) and in-place `addmm_` `fused_linear_cross_entropy` (**-4.44 GB / -63% VRAM** on 128K vocab).
-- Expanded test suite to **111 tests** and added real-scale Llama-3-8B decode, skewed `E=64` MoE layer, and 128K-vocab LCE end-to-end benchmarks.
-- Added Chinese README (`README_zh.md`), summary benchmark figure (`assets/benchmarks.png`), detailed docs (`docs/benchmarks.md`), and minimal usage examples (`examples/`).
+- Expanded and modularized test suite to **112 tests** and added real-scale Llama-3-8B decode, skewed `E=64` MoE layer, and 128K-vocab LCE end-to-end benchmarks.
+- Added Chinese README (`README_zh.md`), summary benchmark figure (`docs/benchmarks.png`), detailed docs (`docs/benchmarks.md`), and minimal usage examples (`examples/`).
 
 ## [0.2.0] - 2026-12-31
 

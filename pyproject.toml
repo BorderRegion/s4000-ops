@@ -35,7 +35,7 @@ where = ["."]
 include = ["s4000_ops*"]
 
 [tool.setuptools.package-data]
-s4000_ops = ["py.typed", "csrc/*.mu", "csrc/*.cpp", "csrc/*.h"]
+s4000_ops = ["py.typed", "csrc/*.mu", "csrc/*.cpp", "csrc/*.h", "csrc/*.cuh"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
