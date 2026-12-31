@@ -185,3 +185,160 @@ def geglu(gate: torch.Tensor, up: torch.Tensor, approximate: str = "tanh") -> to
 def geglu_packed(x: torch.Tensor, approximate: str = "tanh") -> torch.Tensor:
     g, u = x.chunk(2, dim=-1)
     return geglu(g, u, approximate=approximate)
+
+
+# ---------------------------------------------------------------------------
+# Exact SELU & CELU (fixes confirmed torch_musa/muDNN forward formula bugs!)
+#   - muDNN SELU omits SCALE=1.050700987... on x > 0 (returns 4.0 instead of 4.20280)
+#   - muDNN CELU omits division by alpha inside exp(x / alpha) when alpha != 1.0
+# ---------------------------------------------------------------------------
+
+_SELU_ALPHA = 1.6732632423543772848170429916717
+_SELU_SCALE = 1.0507009873554804934193349852946
+
+
+@triton.jit
+def _selu_fwd_kernel(X_ptr, Y_ptr, n_elements, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n_elements
+    x = tl.load(X_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    alpha = 1.6732632423543772
+    scale = 1.0507009873554805
+    y = tl.where(x > 0.0, scale * x, scale * alpha * (tl.exp(tl.minimum(x, 0.0)) - 1.0))
+    tl.store(Y_ptr + offs, y.to(Y_ptr.dtype.element_ty), mask=m)
+
+
+@triton.jit
+def _selu_bwd_kernel(DY_ptr, X_ptr, DX_ptr, n_elements, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n_elements
+    dy = tl.load(DY_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    x = tl.load(X_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    alpha = 1.6732632423543772
+    scale = 1.0507009873554805
+    grad = tl.where(x > 0.0, scale, scale * alpha * tl.exp(tl.minimum(x, 0.0)))
+    tl.store(DX_ptr + offs, (dy * grad).to(DX_ptr.dtype.element_ty), mask=m)
+
+
+class _SeLUFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor):
+        xc = x.contiguous()
+        out = torch.empty_like(xc)
+        n = xc.numel()
+        block = 2048
+        _selu_fwd_kernel[(triton.cdiv(n, block),)](xc, out, n, BLOCK=block, num_warps=pick_num_warps(block))
+        ctx.save_for_backward(xc)
+        return out
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        (xc,) = ctx.saved_tensors
+        dyc = dy.contiguous()
+        dx = torch.empty_like(xc)
+        n = xc.numel()
+        block = 2048
+        _selu_bwd_kernel[(triton.cdiv(n, block),)](dyc, xc, dx, n, BLOCK=block, num_warps=pick_num_warps(block))
+        return dx
+
+
+def selu(x: torch.Tensor, inplace: bool = False) -> torch.Tensor:
+    """Exact SELU activation (fixes torch_musa/muDNN missing scale bug on x > 0)."""
+    if x.device.type != "musa" or x.numel() == 0:
+        return F.selu(x, inplace=inplace)
+    if x.dtype == torch.float64:
+        from .compat import fp64_selu
+
+        out = fp64_selu(x)
+        if inplace:
+            x.copy_(out)
+            return x
+        return out
+    if inplace and not x.requires_grad and x.is_contiguous():
+        n = x.numel()
+        block = 2048
+        _selu_fwd_kernel[(triton.cdiv(n, block),)](x, x, n, BLOCK=block, num_warps=pick_num_warps(block))
+        return x
+    out = _SeLUFn.apply(x)
+    if inplace:
+        x.copy_(out)
+        return x
+    return out
+
+
+@triton.jit
+def _celu_fwd_kernel(X_ptr, Y_ptr, n_elements, alpha, inv_alpha, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n_elements
+    x = tl.load(X_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    y = tl.where(x > 0.0, x, alpha * (tl.exp(tl.minimum(x * inv_alpha, 0.0)) - 1.0))
+    tl.store(Y_ptr + offs, y.to(Y_ptr.dtype.element_ty), mask=m)
+
+
+@triton.jit
+def _celu_bwd_kernel(DY_ptr, X_ptr, DX_ptr, n_elements, inv_alpha, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n_elements
+    dy = tl.load(DY_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    x = tl.load(X_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    grad = tl.where(x > 0.0, 1.0, tl.exp(tl.minimum(x * inv_alpha, 0.0)))
+    tl.store(DX_ptr + offs, (dy * grad).to(DX_ptr.dtype.element_ty), mask=m)
+
+
+class _CeLUFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, alpha: float):
+        xc = x.contiguous()
+        out = torch.empty_like(xc)
+        n = xc.numel()
+        block = 2048
+        inv_alpha = 1.0 / alpha
+        _celu_fwd_kernel[(triton.cdiv(n, block),)](
+            xc, out, n, float(alpha), float(inv_alpha), BLOCK=block, num_warps=pick_num_warps(block)
+        )
+        ctx.save_for_backward(xc)
+        ctx.inv_alpha = float(inv_alpha)
+        return out
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        (xc,) = ctx.saved_tensors
+        dyc = dy.contiguous()
+        dx = torch.empty_like(xc)
+        n = xc.numel()
+        block = 2048
+        _celu_bwd_kernel[(triton.cdiv(n, block),)](
+            dyc, xc, dx, n, ctx.inv_alpha, BLOCK=block, num_warps=pick_num_warps(block)
+        )
+        return dx, None
+
+
+def celu(x: torch.Tensor, alpha: float = 1.0, inplace: bool = False) -> torch.Tensor:
+    """Exact CELU activation (fixes torch_musa/muDNN missing 1/alpha scaling inside exp)."""
+    alpha_f = float(alpha)
+    if x.device.type != "musa" or x.numel() == 0:
+        return F.celu(x, alpha=alpha_f, inplace=inplace)
+    if x.dtype == torch.float64:
+        from .compat import fp64_celu
+
+        out = fp64_celu(x, alpha_f)
+        if inplace:
+            x.copy_(out)
+            return x
+        return out
+    if inplace and not x.requires_grad and x.is_contiguous():
+        n = x.numel()
+        block = 2048
+        _celu_fwd_kernel[(triton.cdiv(n, block),)](
+            x, x, n, alpha_f, 1.0 / alpha_f, BLOCK=block, num_warps=pick_num_warps(block)
+        )
+        return x
+    out = _CeLUFn.apply(x, alpha_f)
+    if inplace:
+        x.copy_(out)
+        return x
+    return out

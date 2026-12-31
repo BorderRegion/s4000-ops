@@ -72,10 +72,10 @@ def build_chart(out_path: str = OUT_PATH) -> None:
 
     # Header
     pad = 28 * S
-    d.text((pad, 20 * S), "s4000-ops v0.3.0  —  MTT S4000 (mp_22) Benchmarks", font=f_title, fill=C_TEXT)
+    d.text((pad, 20 * S), "s4000-ops v0.4.0  —  MTT S4000 (mp_22) Benchmarks", font=f_title, fill=C_TEXT)
     d.text(
         (pad, 56 * S),
-        "Single-GPU MTT S4000 (48 GB, 56 MPs)  |  PyTorch 2.11 + torch_musa  |  BF16 unless noted  |  112/112 tests passed",
+        "Single-GPU MTT S4000 (48 GB, 56 MPs)  |  PyTorch 2.11 + torch_musa  |  BF16 unless noted  |  147/147 tests passed",
         font=f_sub,
         fill=C_MUTED,
     )

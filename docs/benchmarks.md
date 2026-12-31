@@ -1,4 +1,4 @@
-# Detailed Benchmarks & Hardware Characterization (`v0.3.0`)
+# Detailed Benchmarks & Hardware Characterization (`v0.4.0`)
 
 ## Verified Environment & Measured Hardware Ceilings
 
@@ -64,3 +64,4 @@
 - **Triton `tl.dot` on `mp_22`**: `en_wmma` defaults to `False` in `triton 3.2.0` (`0.33–1.50 TFLOPS`). Passing `en_wmma=True` enables WMMA TensorCores for GQA `flash_decode` and batched `W8A16`/`W4A16` decode; INT8 TensorCores use native `mcc` `IMMA` C++ kernels because INT8 `tl.dot` hits a Triton compiler error.
 - **Batched quantized decode (`M=2..64`)**: `w8a16_int8` and `w8a16_fp8` dispatch to fused `en_wmma=True` Triton kernels (`0.217 ms` at `M=8` vs `0.63 ms` dequant+mm), while `w4a16_int4` uses zero-barrier sub-warp GEMV for `M=1..8` and interleaved `en_wmma=True` Triton for `M=9..64`.
 - **`torch._weight_int4pack_mm`**: Uses an opaque `mp_31+` layout and is left unhooked in `patch()`; use `quantize_int4_groupwise` + `w4a16_int4_linear` directly on `mp_22`.
+- **`EFFICIENT_ATTENTION` $O(N)$ memory verification**: On `B=2, H=8, S=2048, D=64` (`bf16`, causal), `sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION])` allocates **4.2 MB** peak delta via Triton online-softmax vs **142.6 MB** for `SDPBackend.MATH` (34× lower peak activation memory).

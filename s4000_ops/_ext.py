@@ -10,7 +10,7 @@ from typing import Optional
 from .utils import ensure_ext_cache_dir, has_musa
 
 _CSRC_DIR = os.path.join(os.path.dirname(__file__), "csrc")
-_SOURCE_FILES = ("bindings.cpp", "int8_gemm.mu", "quant_gemv.mu", "adamw.mu")
+_SOURCE_FILES = ("bindings.cpp", "int8_gemm.mu", "quant_gemv.mu", "adamw.mu", "compat_ops.mu")
 _HEADER_FILES = ("common.cuh",)
 
 

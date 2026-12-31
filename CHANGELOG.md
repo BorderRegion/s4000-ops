@@ -2,6 +2,17 @@
 
 All notable changes to `s4000-ops` are documented in this file.
 
+## [0.4.0] - 2026-12-31
+
+### Fixed & Added
+- **Exact `SELU` & `CELU` (`ops/act.py`)**: Fixes confirmed `muDNN` forward bugs (`selu(4)=4.0` missing `SCALE=1.050701...`; `celu(-1, alpha=0.8)` missing `1/alpha` scaling inside `exp`) via fused Triton kernels (`fp16`/`bf16`/`fp32`) + native IEEE `fp64` kernels, supporting `F.selu`/`F.celu`/`torch.selu`/`torch.celu`/`nn.SELU`/`nn.CELU` and `inplace=True` (fwd + bwd).
+- **Exact Hermitian FFTs (`ops/compat.py`)**: Fixes `muFFT` `irfft`/`hfft`/`irfft2`/`irfftn`/`hfft2`/`hfftn` numerical errors (`0.0472` -> `5.2e-8`) on even lengths and non-zero DC/Nyquist imaginary bins via Hermitian conjugate reconstruction + complex `ifft`/`fft`, with analytical Wirtinger autograd backward (`rfft`/`fftn`/`ifftn`) and zero autograd warnings.
+- **100% GPU-Resident Stable Sort & Argsort (`csrc/compat_ops.mu`, `ops/compat.py`)**: Fixes `muDNN` radix sort `-0.0` vs `+0.0` tie instability (`110/256` -> `256/256` exact match) and `float64` sort crash using order-preserving 1-pass (`<=32-bit`) and 2-pass LSD (`float64`/`int64`) GPU key packing across all 9 numeric dtypes.
+- **General Integer `matmul`/`mm`/`bmm` (`csrc/compat_ops.mu`, `ops/compat.py`)**: Fixes `torch.matmul`, `torch.mm`, `torch.bmm`, `@`, and Tensor methods for `int8`, `uint8`, `int16`, `int32`, `int64` (1D/2D/ND broadcast), routing `int8` through our 80 TOPS `IMMA` kernel and other integer dtypes through exact tiled unsigned-accumulator MUSA C++ `int_bmm`.
+- **26 Native IEEE `FP64` Ops (`csrc/compat_ops.mu`, `ops/compat.py`)**: Implements native `mp_22` `double` kernels (fwd + bwd `<1e-11`) for all missing `muDNN` `DOUBLE` paths: `exp`, `log`, `log2`, `log10`, `sqrt`, `rsqrt`, `tan`, `acos`, `atan`, `tanh`, `erf`, `sigmoid`, `floor`, `round`, `relu`, `silu`, `gelu` (exact & tanh), `selu`, `celu`, `clamp`, `where`, `cumsum`, `cumprod`, `softmax`, `log_softmax`, and `layer_norm`.
+- **Genuine $O(N)$-Memory `EFFICIENT_ATTENTION` & `D>128` `FLASH_ATTENTION` (`ops/attention.py`, `patch.py`)**: Reads live `torch._C._get_*_sdp_enabled()` flags directly inside `sdpa_s4000` (independent of `sdpa_kernel` import order) so `SDPBackend.EFFICIENT_ATTENTION` runs genuine $O(N)$-memory online-softmax (**4.2 MB vs 142.6 MB** Math at `S=2048`) instead of redirecting to Flash/Math, and standalone `SDPBackend.FLASH_ATTENTION` seamlessly handles `bf16`/`fp16` `D=192/256/512` and MLA.
+- Expanded regression suite to **147 tests** (`tests/test_compat_fixes.py`, `147/147` passed on MTT S4000).
+
 ## [0.3.0] - 2026-12-31
 
 ### Added

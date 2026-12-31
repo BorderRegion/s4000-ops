@@ -15,6 +15,7 @@ Addresses every gap confirmed by the P0 audit:
 from __future__ import annotations
 
 import math
+import threading
 from typing import Optional, Tuple
 
 import torch
@@ -23,6 +24,21 @@ import triton
 import triton.language as tl
 
 from ..utils import pick_num_warps
+
+_SDPA_TLS = threading.local()
+
+
+def _sdpa_backend_stack() -> list[str]:
+    st = getattr(_SDPA_TLS, "stack", None)
+    if st is None:
+        st = []
+        _SDPA_TLS.stack = st
+    return st
+
+
+def _current_sdpa_mode() -> Optional[str]:
+    st = _sdpa_backend_stack()
+    return st[-1] if st else None
 
 
 # ---------------------------------------------------------------------------
@@ -859,6 +875,45 @@ def sliding_window_attention(
     return mla_attention(q, k, v, causal=causal, scale=scale, window_size=window_size)
 
 
+def _live_sdp_flags() -> Tuple[bool, bool, bool]:
+    """Read live PyTorch C++ SDP backend flags directly (works even if sdpa_kernel was imported before patch())."""
+    try:
+        return (
+            bool(torch._C._get_flash_sdp_enabled()),
+            bool(torch._C._get_mem_efficient_sdp_enabled()),
+            bool(torch._C._get_math_sdp_enabled()),
+        )
+    except Exception:
+        return (True, True, True)
+
+
+def _run_efficient_online_sdpa(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attn_mask: Optional[torch.Tensor],
+    is_causal: bool,
+    scale: Optional[float],
+) -> torch.Tensor:
+    """Genuine O(N)-memory online-softmax SDPA (Triton FA2 with en_wmma=True or tiled online-softmax)."""
+    Dq, Dv = query.shape[-1], value.shape[-1]
+    eff_scale = (1.0 / math.sqrt(Dq)) if scale is None else float(scale)
+    needs_grad = query.requires_grad or key.requires_grad or value.requires_grad
+    if (
+        not needs_grad
+        and attn_mask is None
+        and query.dtype in (torch.float16, torch.bfloat16)
+        and max(Dq, Dv) <= 256
+    ):
+        return flash_attention_triton_fwd(query, key, value, causal=is_causal, scale=eff_scale)
+    qc = 256 if max(Dq, Dv) > 256 else 512
+    if needs_grad:
+        return _TiledAttentionFn.apply(query, key, value, is_causal, eff_scale, None, attn_mask, qc, qc)
+    return tiled_attention_forward(
+        query, key, value, causal=is_causal, scale=eff_scale, attn_mask=attn_mask, q_chunk=qc, k_chunk=qc
+    )
+
+
 def sdpa_s4000(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -870,7 +925,7 @@ def sdpa_s4000(
     enable_gqa: bool = False,
     orig_sdpa=None,
 ) -> torch.Tensor:
-    """Drop-in SDPA dispatcher for MTT S4000 fixing MLA crash and slow GQA decode."""
+    """Drop-in SDPA dispatcher for MTT S4000 fixing MLA crash, slow GQA decode, and EFFICIENT/FLASH gaps."""
     if orig_sdpa is None:
         orig_sdpa = F.scaled_dot_product_attention
     if (
@@ -890,9 +945,20 @@ def sdpa_s4000(
             query, key, value, attn_mask=attn_mask, dropout_p=dropout_p,
             is_causal=is_causal, scale=scale, enable_gqa=enable_gqa,
         )
+    # Inspect live PyTorch C++ SDP flags directly so sdpa_kernel(...) works even if imported before patch()!
+    flash_on, eff_on, math_on = _live_sdp_flags()
+    sdpa_mode = _current_sdpa_mode()
+    efficient_requested = (sdpa_mode == "efficient_only") or (eff_on and not flash_on)
+    flash_only = (sdpa_mode == "flash_only") or (flash_on and not eff_on and not math_on)
+
+    # 0. Explicit sdpa_kernel([EFFICIENT_ATTENTION]) (or [EFFICIENT_ATTENTION, MATH]):
+    #    run genuine O(N)-memory online-softmax kernel (never materializes O(N^2) Math matrix!).
+    if efficient_requested:
+        return _run_efficient_online_sdpa(query, key, value, attn_mask, is_causal, scale)
+
     # 1. MLA (qk_head_dim != v_head_dim) crashes torch_musa SDPA! Use V-pad / tiled fallback.
     if Dq != Dv:
-        if Dq > Dv and query.dtype in (torch.float16, torch.bfloat16, torch.float32):
+        if Dq > Dv and query.dtype in (torch.float16, torch.bfloat16, torch.float32) and not flash_only:
             try:
                 eff_scale = (1.0 / math.sqrt(Dq)) if scale is None else float(scale)
                 vp = F.pad(value, (0, Dq - Dv))
@@ -902,8 +968,9 @@ def sdpa_s4000(
                 )[..., :Dv].contiguous()
             except Exception:
                 pass
-        return mla_attention(query, key, value, causal=is_causal, scale=scale, attn_mask=attn_mask)
-    # 2. Decode GQA (Sq == 1, no mask, inference): ~3x faster Split-K FlashDecoding!
+        return _run_efficient_online_sdpa(query, key, value, attn_mask, is_causal, scale)
+
+    # 2. Decode GQA (Sq == 1, no mask, inference): ~3.6x-5.7x faster Split-K FlashDecoding!
     if (
         Sq == 1
         and attn_mask is None
@@ -911,9 +978,26 @@ def sdpa_s4000(
         and not (query.requires_grad or key.requires_grad or value.requires_grad)
         and Sk >= 128
         and Dq <= 512
+        and (flash_on or eff_on)
     ):
         return flash_decode_gqa(query, key, value, scale=scale)
-    # 3. For Dq == Dv (including d=72, 192, 256), native torch_musa SDPA is 6x-15x faster than tiled/Triton.
+
+    # 3. Standalone sdpa_kernel([FLASH_ATTENTION]) on bf16/fp16:
+    #    - D <= 128: run fast native muDNN FlashAttention, seamlessly falling back to our O(N)-memory
+    #      Triton FA2 / tiled online-softmax kernel if muDNN rejects the shape/mask.
+    #    - D > 128 (192/256/512): run our O(N)-memory Triton FA2 / tiled online-softmax directly.
+    if flash_only and query.dtype in (torch.float16, torch.bfloat16):
+        if max(Dq, Dv) > 128:
+            return _run_efficient_online_sdpa(query, key, value, attn_mask, is_causal, scale)
+        try:
+            return orig_sdpa(
+                query, key, value, attn_mask=attn_mask, dropout_p=dropout_p,
+                is_causal=is_causal, scale=scale, enable_gqa=enable_gqa,
+            )
+        except RuntimeError:
+            return _run_efficient_online_sdpa(query, key, value, attn_mask, is_causal, scale)
+
+    # 4. For Dq == Dv (including d=72, 192, 256), native torch_musa SDPA is 6x-15x faster than tiled/Triton.
     return orig_sdpa(
         query, key, value, attn_mask=attn_mask, dropout_p=dropout_p,
         is_causal=is_causal, scale=scale, enable_gqa=enable_gqa,
