@@ -8,8 +8,9 @@ from .attention import (
     sdpa_s4000,
     sliding_window_attention,
     tiled_attention_forward,
+    varlen_paged_attention,
 )
-from .dit import adaln_zero_gate_residual, patchify_2d, unpatchify_2d
+from .dit import adaln_zero_gate_residual, conv2d_fp32_ieee, patchify_2d, unpatchify_2d
 from .lora import fused_lora_linear
 from .loss import cross_entropy, fused_linear_cross_entropy
 from .moe import grouped_mm, moe_permute, moe_topk_softmax, moe_unpermute
@@ -34,6 +35,7 @@ __all__ = [
     "add_rms_norm",
     "apply_rope",
     "build_rope_cache_nd",
+    "conv2d_fp32_ieee",
     "cross_entropy",
     "flash_attention_triton_fwd",
     "flash_decode_gqa",
@@ -68,6 +70,7 @@ __all__ = [
     "swiglu_packed",
     "tiled_attention_forward",
     "unpatchify_2d",
+    "varlen_paged_attention",
     "w4a16_int4_linear",
     "w8a16_fp8_linear",
     "w8a16_int8_linear",

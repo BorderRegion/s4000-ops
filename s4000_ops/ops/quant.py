@@ -539,6 +539,40 @@ def _w4a16_int4_gemv_kernel(
     tl.store(Y_ptr + m_row * N + n_offs, acc.to(Y_ptr.dtype.element_ty), mask=nm)
 
 
+@triton.jit
+def _dequant_int4_kernel(
+    WP_ptr,
+    SC_ptr,
+    ZP_ptr,
+    OUT_ptr,
+    N,
+    K2,
+    NUM_GROUPS,
+    GROUP_SIZE2,
+    HAS_ZEROS: tl.constexpr,
+    BLOCK_K2: tl.constexpr,
+):
+    row = tl.program_id(0)
+    k2_base = tl.program_id(1) * BLOCK_K2
+    offs = k2_base + tl.arange(0, BLOCK_K2)
+    m = offs < K2
+    packed = tl.load(WP_ptr + row * K2 + offs, mask=m, other=0).to(tl.uint32)
+    lo = (packed & 0x0F).to(tl.float32)
+    hi = ((packed >> 4) & 0x0F).to(tl.float32)
+    g = offs // GROUP_SIZE2
+    sc = tl.load(SC_ptr + row * NUM_GROUPS + g, mask=m, other=0.0).to(tl.float32)
+    if HAS_ZEROS:
+        zp = tl.load(ZP_ptr + row * NUM_GROUPS + g, mask=m, other=0.0).to(tl.float32)
+        w_lo = lo * sc + zp
+        w_hi = hi * sc + zp
+    else:
+        w_lo = (lo - 8.0) * sc
+        w_hi = (hi - 8.0) * sc
+    out_row = OUT_ptr + row * (K2 * 2)
+    tl.store(out_row + offs * 2, w_lo.to(OUT_ptr.dtype.element_ty), mask=m)
+    tl.store(out_row + offs * 2 + 1, w_hi.to(OUT_ptr.dtype.element_ty), mask=m)
+
+
 def _dequant_int4_weight(
     w_packed: torch.Tensor,
     scales: torch.Tensor,
@@ -548,6 +582,18 @@ def _dequant_int4_weight(
 ) -> torch.Tensor:
     N, K2 = w_packed.shape
     K = K2 * 2
+    if w_packed.device.type == "musa" and group_size % 2 == 0:
+        wp_c = w_packed.contiguous()
+        sc_c = scales.contiguous()
+        has_z = zeros is not None
+        out = torch.empty((N, K), device=w_packed.device, dtype=dtype)
+        bk2 = min(1024, max(128, triton.next_power_of_2(K2)))
+        _dequant_int4_kernel[(N, triton.cdiv(K2, bk2))](
+            wp_c, sc_c, zeros.contiguous() if has_z else sc_c, out,
+            N, K2, sc_c.shape[1], group_size // 2,
+            HAS_ZEROS=has_z, BLOCK_K2=bk2, num_warps=pick_num_warps(bk2),
+        )
+        return out
     lo = (w_packed & 0x0F).to(dtype)
     hi = ((w_packed >> 4) & 0x0F).to(dtype)
     w_u = torch.stack((lo, hi), dim=-1).view(N, K)

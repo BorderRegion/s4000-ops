@@ -540,6 +540,59 @@ class _TiledAttentionFn(torch.autograd.Function):
         return dq, dk, dv, None, None, None, None, None, None
 
 
+def varlen_paged_attention(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    seqused_k: torch.Tensor,
+    block_table: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_kv: int,
+    causal: bool = True,
+    scale: Optional[float] = None,
+    return_softmax_lse: bool = False,
+):
+    """Wrapper over MUSA's native mp22_flash_attn_varlen_func for paged KV caches.
+
+    Expects:
+      q: [total_q, Hq, D]
+      k_cache, v_cache: [num_blocks, page_size=32, Hkv, D]
+      cu_seqlens_q: [B + 1] int32 (cumulative Q sequence lengths)
+      seqused_k: [B] int32 (per-sequence KV lengths — note the underlying schema mislabels
+          this parameter as 'cu_kv_seqlen'; if a [B + 1] cumulative tensor is passed, it is
+          converted automatically via diff).
+      block_table: [B, max_blocks] int32 (negative padding indices are clamped to 0).
+    """
+    if k_cache.shape[1] != 32:
+        raise ValueError(f"mp22_flash_attn_varlen_func requires page_size == 32, got {k_cache.shape[1]}")
+    B = cu_seqlens_q.shape[0] - 1
+    if seqused_k.shape[0] == B + 1:
+        seq_k = (seqused_k[1:] - seqused_k[:-1]).to(torch.int32).contiguous()
+    else:
+        seq_k = seqused_k.to(torch.int32).contiguous()
+    bt_safe = block_table.clamp_min(0).to(torch.int32).contiguous()
+    Dq = q.shape[-1]
+    if scale is None:
+        scale = 1.0 / math.sqrt(Dq)
+    out = torch.empty_like(q)
+    lse = (
+        torch.empty((q.shape[1], q.shape[0]), device=q.device, dtype=torch.float32)
+        if return_softmax_lse
+        else None
+    )
+    fn = getattr(getattr(torch.ops, "_MUSA_FLASH_ATTN", None), "mp22_flash_attn_varlen_func", None)
+    if fn is None:
+        raise RuntimeError("torch.ops._MUSA_FLASH_ATTN.mp22_flash_attn_varlen_func is unavailable")
+    fn(
+        q, k_cache, v_cache, out, lse,
+        cu_seqlens_q.to(torch.int32).contiguous(), seq_k, bt_safe,
+        float(scale), int(max_seqlen_q), int(max_seqlen_kv),
+        bool(causal), bool(return_softmax_lse),
+    )
+    return (out, lse) if return_softmax_lse else out
+
+
 def mla_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -549,7 +602,12 @@ def mla_attention(
     window_size: Optional[int] = None,
     attn_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """MLA / arbitrary head-dim attention (supports qk_head_dim != v_head_dim, d=192/256/512/576, fwd+bwd)."""
+    """MLA / arbitrary head-dim attention (supports qk_head_dim != v_head_dim, d=192/256/512/576, fwd+bwd).
+
+    On MTT S4000, padding V up to Dq and running native torch_musa SDPA is 3.2x-4.5x faster
+    than chunked online attention for both MLA (192/128, 576/512) with exact autograd backward.
+    Falls back to tiled online-softmax attention for Dv > Dq, sliding_window, or unsupported dims.
+    """
     B, Hq, Sq, Dq = q.shape
     _, Hkv, Sk, Dv = v.shape
     if scale is None:
@@ -565,6 +623,25 @@ def mla_attention(
         and (not causal or Sk == 1)
     ):
         return flash_decode_gqa(q, k, v, scale=scale, window_size=window_size)
+
+    # Fast path: pad V to Dq and use native torch_musa SDPA (works for MLA 192/128 & 576/512 fwd+bwd!).
+    if (
+        q.device.type == "musa"
+        and window_size is None
+        and Dq >= Dv
+        and Dq != Dv
+        and q.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        try:
+            vp = F.pad(v, (0, Dq - Dv))
+            out = F.scaled_dot_product_attention(
+                q, k, vp, attn_mask=attn_mask, is_causal=causal,
+                scale=float(scale), enable_gqa=(Hq != Hkv),
+            )
+            return out[..., :Dv].contiguous()
+        except Exception:
+            pass
+
     if q.requires_grad or k.requires_grad or v.requires_grad:
         qc = 256 if max(Dq, Dv) > 256 else 512
         return _TiledAttentionFn.apply(q, k, v, causal, float(scale), window_size, attn_mask, qc, qc)
@@ -606,7 +683,7 @@ def sdpa_s4000(
     enable_gqa: bool = False,
     orig_sdpa=None,
 ) -> torch.Tensor:
-    """Drop-in SDPA dispatcher for MTT S4000 fixing MLA crash, slow decode, and missing dims."""
+    """Drop-in SDPA dispatcher for MTT S4000 fixing MLA crash and slow GQA decode."""
     if orig_sdpa is None:
         orig_sdpa = F.scaled_dot_product_attention
     if (
@@ -626,10 +703,20 @@ def sdpa_s4000(
             query, key, value, attn_mask=attn_mask, dropout_p=dropout_p,
             is_causal=is_causal, scale=scale, enable_gqa=enable_gqa,
         )
-    # 1. MLA (qk_head_dim != v_head_dim) crashes torch_musa SDPA!
+    # 1. MLA (qk_head_dim != v_head_dim) crashes torch_musa SDPA! Use V-pad / tiled fallback.
     if Dq != Dv:
+        if Dq > Dv and query.dtype in (torch.float16, torch.bfloat16, torch.float32):
+            try:
+                eff_scale = (1.0 / math.sqrt(Dq)) if scale is None else float(scale)
+                vp = F.pad(value, (0, Dq - Dv))
+                return orig_sdpa(
+                    query, key, vp, attn_mask=attn_mask, is_causal=is_causal,
+                    scale=eff_scale, enable_gqa=enable_gqa,
+                )[..., :Dv].contiguous()
+            except Exception:
+                pass
         return mla_attention(query, key, value, causal=is_causal, scale=scale, attn_mask=attn_mask)
-    # 2. Decode GQA (Sq == 1, no mask, inference): 12x-18x faster Split-K FlashDecoding!
+    # 2. Decode GQA (Sq == 1, no mask, inference): ~3x faster Split-K FlashDecoding!
     if (
         Sq == 1
         and attn_mask is None
@@ -639,9 +726,7 @@ def sdpa_s4000(
         and Dq <= 512
     ):
         return flash_decode_gqa(query, key, value, scale=scale)
-    # 3. Large head_dim (> 128) where muDNN FlashAttention falls back to slow Math SDPA.
-    if Dq > 128 and query.dtype in (torch.float16, torch.bfloat16) and attn_mask is None and Sk >= 512:
-        return mla_attention(query, key, value, causal=is_causal, scale=scale)
+    # 3. For Dq == Dv (including d=72, 192, 256), native torch_musa SDPA is 6x-15x faster than tiled/Triton.
     return orig_sdpa(
         query, key, value, attn_mask=attn_mask, dropout_p=dropout_p,
         is_causal=is_causal, scale=scale, enable_gqa=enable_gqa,

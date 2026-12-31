@@ -295,37 +295,147 @@ def _qk_norm_rope_fwd_kernel(
         tl.store(y_base + off1, y1.to(Y_ptr.dtype.element_ty), mask=mask)
 
 
+@triton.jit
+def _qk_norm_rope_bwd_kernel(
+    DY_ptr,
+    X_ptr,
+    W_ptr,
+    COS_ptr,
+    SIN_ptr,
+    DX_ptr,
+    DW_PART_ptr,
+    stride_xb,
+    stride_xs,
+    stride_xh,
+    stride_cb,
+    stride_cs,
+    S,
+    H,
+    D,
+    HALF_D,
+    eps,
+    COS_BATCHED: tl.constexpr,
+    INTERLEAVED: tl.constexpr,
+    NEED_DW: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_HALF: tl.constexpr,
+):
+    bs = tl.program_id(0)
+    b = bs // S
+    s = bs % S
+    c_off = (b * stride_cb + s * stride_cs) if COS_BATCHED else (s * stride_cs)
+    d = tl.arange(0, BLOCK_HALF)
+    dm = d < HALF_D
+    cos = tl.load(COS_ptr + c_off + d, mask=dm, other=1.0).to(tl.float32)
+    sin = tl.load(SIN_ptr + c_off + d, mask=dm, other=0.0).to(tl.float32)
+
+    if INTERLEAVED:
+        o0 = 2 * d
+        o1 = o0 + 1
+    else:
+        o0 = d
+        o1 = d + HALF_D
+    w0 = tl.load(W_ptr + o0, mask=dm, other=0.0).to(tl.float32)
+    w1 = tl.load(W_ptr + o1, mask=dm, other=0.0).to(tl.float32)
+    dw0_acc = tl.zeros((BLOCK_HALF,), dtype=tl.float32)
+    dw1_acc = tl.zeros((BLOCK_HALF,), dtype=tl.float32)
+
+    x_base = X_ptr + b * stride_xb + s * stride_xs
+    dy_base = DY_ptr + b * stride_xb + s * stride_xs
+    dx_base = DX_ptr + b * stride_xb + s * stride_xs
+    for h0 in range(0, H, BLOCK_H):
+        h = h0 + tl.arange(0, BLOCK_H)
+        hm = h < H
+        mask = hm[:, None] & dm[None, :]
+        off0 = h[:, None] * stride_xh + o0[None, :]
+        off1 = h[:, None] * stride_xh + o1[None, :]
+        x0 = tl.load(x_base + off0, mask=mask, other=0.0).to(tl.float32)
+        x1 = tl.load(x_base + off1, mask=mask, other=0.0).to(tl.float32)
+        dy0 = tl.load(dy_base + off0, mask=mask, other=0.0).to(tl.float32)
+        dy1 = tl.load(dy_base + off1, mask=mask, other=0.0).to(tl.float32)
+        # Inverse RoPE rotation on grad output
+        dn0 = dy0 * cos[None, :] + dy1 * sin[None, :]
+        dn1 = -dy0 * sin[None, :] + dy1 * cos[None, :]
+        # Recompute RMSNorm rstd and x_hat
+        var = (tl.sum(x0 * x0, axis=1) + tl.sum(x1 * x1, axis=1)) / D
+        rstd = tl.rsqrt(var + eps)
+        xh0 = x0 * rstd[:, None]
+        xh1 = x1 * rstd[:, None]
+        if NEED_DW:
+            dw0_acc += tl.sum(dn0 * xh0, axis=0)
+            dw1_acc += tl.sum(dn1 * xh1, axis=0)
+        dw_dn0 = dn0 * w0[None, :]
+        dw_dn1 = dn1 * w1[None, :]
+        c1 = (tl.sum(dw_dn0 * xh0, axis=1) + tl.sum(dw_dn1 * xh1, axis=1)) / D
+        dx0 = (dw_dn0 - xh0 * c1[:, None]) * rstd[:, None]
+        dx1 = (dw_dn1 - xh1 * c1[:, None]) * rstd[:, None]
+        tl.store(dx_base + off0, dx0.to(DX_ptr.dtype.element_ty), mask=mask)
+        tl.store(dx_base + off1, dx1.to(DX_ptr.dtype.element_ty), mask=mask)
+    if NEED_DW:
+        tl.store(DW_PART_ptr + bs * D + o0, dw0_acc, mask=dm)
+        tl.store(DW_PART_ptr + bs * D + o1, dw1_acc, mask=dm)
+
+
+class _QKNormRoPEFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, w: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, eps: float, interleaved: bool, bshd: bool):
+        if bshd:
+            B, S, H, D = x.shape
+            xc = x.contiguous()
+            sxb, sxs, sxh = xc.stride(0), xc.stride(1), xc.stride(2)
+        else:
+            B, H, S, D = x.shape
+            xc = x.contiguous()
+            sxb, sxh, sxs = xc.stride(0), xc.stride(1), xc.stride(2)
+        c, s, batched = _normalize_cos_sin(cos, sin, B, S, D)
+        w_c = w.contiguous()
+        out = torch.empty_like(xc)
+        half_d = D // 2
+        block_half = max(32, triton.next_power_of_2(half_d))
+        block_h = 8 if block_half <= 64 else 4
+        _qk_norm_rope_fwd_kernel[(B * S,)](
+            xc, w_c, c, s, out,
+            sxb, sxs, sxh,
+            c.stride(0) if batched else 0, c.stride(-2),
+            S, H, D, half_d, float(eps),
+            COS_BATCHED=batched, INTERLEAVED=interleaved,
+            BLOCK_H=block_h, BLOCK_HALF=block_half,
+            num_warps=pick_num_warps(block_h * block_half),
+        )
+        ctx.save_for_backward(xc, w_c, c, s)
+        ctx.meta = (B, S, H, D, half_d, sxb, sxs, sxh, batched, interleaved, eps, block_h, block_half)
+        return out
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        xc, w_c, c, s = ctx.saved_tensors
+        B, S, H, D, half_d, sxb, sxs, sxh, batched, interleaved, eps, block_h, block_half = ctx.meta
+        dy_c = dy.contiguous()
+        dx = torch.empty_like(xc)
+        need_dw = ctx.needs_input_grad[1]
+        dw_p = torch.empty((B * S, D), device=xc.device, dtype=torch.float32) if need_dw else s
+        _qk_norm_rope_bwd_kernel[(B * S,)](
+            dy_c, xc, w_c, c, s, dx, dw_p,
+            sxb, sxs, sxh,
+            c.stride(0) if batched else 0, c.stride(-2),
+            S, H, D, half_d, float(eps),
+            COS_BATCHED=batched, INTERLEAVED=interleaved, NEED_DW=need_dw,
+            BLOCK_H=block_h, BLOCK_HALF=block_half,
+            num_warps=pick_num_warps(block_h * block_half),
+        )
+        dw = dw_p.sum(dim=0).to(w_c.dtype) if need_dw else None
+        return dx, dw, None, None, None, None, None
+
+
 def _qk_norm_rope_single(
     x: torch.Tensor, w: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, eps: float, interleaved: bool, layout: str
 ) -> torch.Tensor:
     from .norm import rms_norm
 
     bshd = layout == "bshd"
-    if x.device.type != "musa" or x.requires_grad or w.requires_grad or x.shape[-1] > 512:
+    if x.device.type != "musa" or x.shape[-1] > 512 or (x.shape[-1] % 2 != 0):
         return apply_rope(rms_norm(x, w, eps), cos, sin, interleaved=interleaved, layout=layout)
-    if bshd:
-        B, S, H, D = x.shape
-        xc = x.contiguous()
-        sxb, sxs, sxh = xc.stride(0), xc.stride(1), xc.stride(2)
-    else:
-        B, H, S, D = x.shape
-        xc = x.contiguous()
-        sxb, sxh, sxs = xc.stride(0), xc.stride(1), xc.stride(2)
-    c, s, batched = _normalize_cos_sin(cos, sin, B, S, D)
-    out = torch.empty_like(xc)
-    half_d = D // 2
-    block_half = max(32, triton.next_power_of_2(half_d))
-    block_h = 8 if block_half <= 64 else 4
-    _qk_norm_rope_fwd_kernel[(B * S,)](
-        xc, w.contiguous(), c, s, out,
-        sxb, sxs, sxh,
-        c.stride(0) if batched else 0, c.stride(-2),
-        S, H, D, half_d, float(eps),
-        COS_BATCHED=batched, INTERLEAVED=interleaved,
-        BLOCK_H=block_h, BLOCK_HALF=block_half,
-        num_warps=pick_num_warps(block_h * block_half),
-    )
-    return out
+    return _QKNormRoPEFn.apply(x, w, cos, sin, float(eps), interleaved, bshd)
 
 
 def qk_norm_rope(

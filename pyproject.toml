@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "s4000-ops"
-version = "0.1.0"
+version = "0.2.0"
 description = "Bugfixes, missing operators, and fused MUSA/Triton kernels optimized for MTT S4000 (mp_22) LLM and DiT training and inference."
 readme = "README.md"
 requires-python = ">=3.10"

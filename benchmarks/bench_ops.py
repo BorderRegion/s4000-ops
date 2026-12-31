@@ -146,18 +146,31 @@ def main():
     ))
     del q_d, k_d, v_d, q_d8, k_d8, v_d8
 
-    # 6. MoE grouped_mm & AdamW
-    E, T, K, N = 8, 2048, 2048, 2048
-    ga = torch.randn(T, K, device=DEVICE, dtype=torch.bfloat16) * 0.1
-    gb = torch.randn(E, K, N, device=DEVICE, dtype=torch.bfloat16) * 0.1
-    offs = torch.linspace(T // E, T, E, device=DEVICE, dtype=torch.int32)
-    rows.append(show(
-        "grouped_mm E8 T2048 K2048 N2048",
-        bench_ms(lambda: F.grouped_mm(ga, gb, offs=offs), warmup=3, iters=15),
-        bench_ms(lambda: s4000_ops.grouped_mm(ga, gb, offs=offs), warmup=3, iters=15),
-        lambda ms: f"{2.0*T*K*N/(ms*1e9):.2f}TFLOPS",
-    ))
-    del ga, gb
+    # 6. MoE grouped_mm (E=8 and E=64) & AdamW (multi-tensor)
+    for E, T, K, N in [(8, 2048, 2048, 2048), (64, 2048, 2048, 1024)]:
+        ga = torch.randn(T, K, device=DEVICE, dtype=torch.bfloat16) * 0.1
+        gb = torch.randn(E, K, N, device=DEVICE, dtype=torch.bfloat16) * 0.1
+        offs = torch.linspace(T // E, T, E, device=DEVICE, dtype=torch.int32)
+        rows.append(show(
+            f"grouped_mm E{E} T{T} K{K} N{N}",
+            bench_ms(lambda: F.grouped_mm(ga, gb, offs=offs), warmup=3, iters=15),
+            bench_ms(lambda: s4000_ops.grouped_mm(ga, gb, offs=offs), warmup=3, iters=15),
+            lambda ms, fl=2.0*T*K*N: f"{fl/(ms*1e9):.2f}TFLOPS",
+        ))
+        del ga, gb
+
+    # MLA V-pad vs tiled online attention
+    for Dq, Dv, S, B, H in [(192, 128, 1024, 2, 16), (576, 512, 512, 1, 8)]:
+        qm = torch.randn(B, H, S, Dq, device=DEVICE, dtype=torch.bfloat16) * 0.2
+        km = torch.randn(B, H, S, Dq, device=DEVICE, dtype=torch.bfloat16) * 0.2
+        vm = torch.randn(B, H, S, Dv, device=DEVICE, dtype=torch.bfloat16) * 0.2
+        qc = 256 if max(Dq, Dv) > 256 else 512
+        rows.append(show(
+            f"mla_{Dq}_{Dv} s{S} (vs tiled)",
+            bench_ms(lambda: s4000_ops.tiled_attention_forward(qm, km, vm, causal=True, q_chunk=qc, k_chunk=qc), warmup=2, iters=8),
+            bench_ms(lambda: s4000_ops.mla_attention(qm, km, vm, causal=True), warmup=2, iters=8),
+        ))
+        del qm, km, vm
 
     ps1 = [torch.randn(1024, 1024, device=DEVICE, dtype=torch.bfloat16, requires_grad=True) for _ in range(16)]
     ps2 = [p.detach().clone().requires_grad_(True) for p in ps1]

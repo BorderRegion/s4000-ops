@@ -444,3 +444,216 @@ def test_patch_and_unpatch_roundtrip():
         bi = torch.randint(-32, 32, (128, 64), dtype=torch.int8, device=DEVICE)
         assert torch.equal(torch._int_mm(ai, bi).cpu(), torch.mm(ai.float().cpu(), bi.float().cpu()).to(torch.int32))
     assert not s4000_ops.is_patched()
+
+
+    assert not s4000_ops.is_patched()
+
+
+def test_group_norm_silu_bwd():
+    torch.manual_seed(20)
+    x = torch.randn(2, 64, 16, 16)
+    w = torch.randn(64)
+    b = torch.randn(64)
+    go = torch.randn_like(x) * 0.1
+    x0, w0, b0 = x.clone().requires_grad_(True), w.clone().requires_grad_(True), b.clone().requires_grad_(True)
+    y0 = F.silu(F.group_norm(x0, 16, w0, b0, 1e-5))
+    y0.backward(go)
+
+    xm = x.to(DEVICE, torch.bfloat16).detach().requires_grad_(True)
+    wm = w.to(DEVICE, torch.bfloat16).detach().requires_grad_(True)
+    bm = b.to(DEVICE, torch.bfloat16).detach().requires_grad_(True)
+    ym = s4000_ops.group_norm_silu(xm, 16, wm, bm, 1e-5, apply_silu=True)
+    ym.backward(go.to(DEVICE, torch.bfloat16))
+    _check(ym, y0, torch.bfloat16, tag="gn_silu_y")
+    _check(xm.grad, x0.grad, torch.bfloat16, is_bwd=True, tag="gn_silu_dx")
+    _check(wm.grad, w0.grad, torch.bfloat16, is_bwd=True, tag="gn_silu_dw")
+    _check(bm.grad, b0.grad, torch.bfloat16, is_bwd=True, tag="gn_silu_db")
+
+
+@pytest.mark.parametrize("interleaved", [False, True])
+@pytest.mark.parametrize("layout", ["bhsd", "bshd"])
+def test_qk_norm_rope_bwd(interleaved, layout):
+    torch.manual_seed(21)
+    B, H, S, D = 2, 8, 32, 128
+    cos, sin = s4000_ops.build_rope_cache_nd((S,), (D,), device="cpu")
+    xc = torch.randn(B, H, S, D) if layout == "bhsd" else torch.randn(B, S, H, D)
+    wc = torch.randn(D)
+    go = torch.randn_like(xc) * 0.1
+
+    x0, w0 = xc.clone().requires_grad_(True), wc.clone().requires_grad_(True)
+    n0 = x0 * torch.rsqrt(x0.pow(2).mean(-1, keepdim=True) + 1e-6) * w0
+    y0 = s4000_ops.apply_rope(n0, cos, sin, interleaved=interleaved, layout=layout)
+    y0.backward(go)
+
+    xm = xc.to(DEVICE, torch.bfloat16).detach().requires_grad_(True)
+    wm = wc.to(DEVICE, torch.bfloat16).detach().requires_grad_(True)
+    qm, _ = s4000_ops.qk_norm_rope(
+        xm, xm.detach().clone(), wm, wm.detach().clone(),
+        cos.to(DEVICE), sin.to(DEVICE), eps=1e-6, interleaved=interleaved, layout=layout,
+    )
+    qm.backward(go.to(DEVICE, torch.bfloat16))
+    _check(qm, y0, torch.bfloat16, tag="qk_norm_rope_bwd_y")
+    _check(xm.grad, x0.grad, torch.bfloat16, is_bwd=True, tag="qk_norm_rope_bwd_dx")
+    _check(wm.grad, w0.grad, torch.bfloat16, is_bwd=True, tag="qk_norm_rope_bwd_dw")
+
+
+@pytest.mark.parametrize("norm", [True, False])
+def test_moe_topk_softmax_bwd(norm):
+    torch.manual_seed(22)
+    lc = torch.randn(32, 16)
+    go = torch.randn(32, 2) * 0.2
+    l0 = lc.clone().requires_grad_(True)
+    p0 = torch.softmax(l0, dim=-1)
+    w0, _ = torch.topk(p0, 2, dim=-1)
+    if norm:
+        w0 = w0 / w0.sum(dim=-1, keepdim=True)
+    w0.backward(go)
+
+    lm = lc.to(DEVICE, torch.float32).detach().requires_grad_(True)
+    wm, _ = s4000_ops.moe_topk_softmax(lm, top_k=2, norm_topk_prob=norm)
+    wm.backward(go.to(DEVICE, torch.float32))
+    _check(wm, w0, torch.float32, tag=f"moe_topk_norm{norm}_y")
+    _check(lm.grad, l0.grad, torch.float32, is_bwd=True, tag=f"moe_topk_norm{norm}_dl")
+
+
+@pytest.mark.parametrize("counts", [[16, 16, 16, 16], [10, 22, 12, 20], [5, 0, 59, 0]])
+def test_grouped_mm_all_paths_and_bias(counts):
+    torch.manual_seed(23)
+    T, K, N = sum(counts), 128, 192
+    E = len(counts)
+    offs = torch.tensor(counts, dtype=torch.int32).cumsum(0).to(torch.int32)
+    ac = torch.randn(T, K) * 0.1
+    bc = torch.randn(E, K, N) * 0.1
+    bic = torch.randn(E, N) * 0.05
+    go = torch.randn(T, N) * 0.1
+
+    a0, b0, bi0 = ac.clone().requires_grad_(True), bc.clone().requires_grad_(True), bic.clone().requires_grad_(True)
+    segs = []
+    p = 0
+    for e, c in enumerate(counts):
+        if c > 0:
+            segs.append(torch.mm(a0[p : p + c], b0[e]) + bi0[e])
+        p += c
+    y0 = torch.cat(segs, dim=0)
+    y0.backward(go)
+
+    am = ac.to(DEVICE, torch.bfloat16).detach().requires_grad_(True)
+    bm = bc.to(DEVICE, torch.bfloat16).detach().requires_grad_(True)
+    bim = bic.to(DEVICE, torch.bfloat16).detach().requires_grad_(True)
+    ym = s4000_ops.grouped_mm(am, bm, offs=offs.to(DEVICE), bias=bim)
+    ym.backward(go.to(DEVICE, torch.bfloat16))
+    _check(ym, y0, torch.bfloat16, tag=f"gmm_{counts}_y")
+    _check(am.grad, a0.grad, torch.bfloat16, is_bwd=True, tag=f"gmm_{counts}_da")
+    _check(bm.grad, b0.grad, torch.bfloat16, is_bwd=True, tag=f"gmm_{counts}_db")
+    _check(bim.grad, bi0.grad, torch.bfloat16, is_bwd=True, tag=f"gmm_{counts}_dbi")
+
+
+def test_adamw_multitensor_amsgrad_maximize():
+    torch.manual_seed(24)
+    # Multi-tensor batch (20 tensors > MT_MAX=16 to test chunking!)
+    ps1 = [torch.randn(128, 128, device=DEVICE, dtype=torch.float32, requires_grad=True) for _ in range(20)]
+    ps2 = [p.detach().clone().requires_grad_(True) for p in ps1]
+    o1 = s4000_ops.S4000FusedAdamW(ps1, lr=1e-2, weight_decay=0.01)
+    o2 = torch.optim.AdamW(ps2, lr=1e-2, weight_decay=0.01)
+    for _ in range(2):
+        for p1, p2 in zip(ps1, ps2):
+            g = torch.randn_like(p1) * 0.1
+            p1.grad, p2.grad = g, g.clone()
+        o1.step()
+        o2.step()
+    for i, (p1, p2) in enumerate(zip(ps1, ps2)):
+        _check(p1, p2, torch.float32, tag=f"adamw_mt_{i}")
+
+    for kw in [{"amsgrad": True}, {"maximize": True}]:
+        q1 = torch.randn(128, 128, device=DEVICE, dtype=torch.float32, requires_grad=True)
+        q2 = q1.detach().clone().requires_grad_(True)
+        g = torch.randn_like(q1) * 0.1
+        q1.grad, q2.grad = g, g.clone()
+        s4000_ops.S4000FusedAdamW([q1], lr=1e-2, weight_decay=0.01, **kw).step()
+        torch.optim.AdamW([q2], lr=1e-2, weight_decay=0.01, **kw).step()
+        _check(q1, q2, torch.float32, tag=f"adamw_{kw}")
+
+
+def test_strict_fp32_conv2d_and_sdpa_kernel_redirect():
+    torch.manual_seed(25)
+    cx = torch.randn(2, 16, 32, 32)
+    cw = torch.randn(32, 16, 3, 3) * 0.2
+    cb = torch.randn(32) * 0.1
+    ref = F.conv2d(cx, cw, cb, padding=1)
+
+    orig_c = torch.backends.cudnn.allow_tf32
+    try:
+        torch.backends.cudnn.allow_tf32 = False
+        with s4000_ops.patched_context(strict_fp32_conv=True, patch_sdpa_kernel=True):
+            out = F.conv2d(cx.to(DEVICE), cw.to(DEVICE), cb.to(DEVICE), padding=1)
+            assert (out.cpu() - ref).abs().max().item() < 1e-4, "strict_fp32_conv failed to enforce IEEE FP32"
+
+            # EFFICIENT_ATTENTION must redirect cleanly instead of crashing!
+            q = torch.randn(1, 4, 64, 64, device=DEVICE, dtype=torch.bfloat16)
+            k = torch.randn(1, 4, 64, 64, device=DEVICE, dtype=torch.bfloat16)
+            v = torch.randn(1, 4, 64, 64, device=DEVICE, dtype=torch.bfloat16)
+            with torch.nn.attention.sdpa_kernel([torch.nn.attention.SDPBackend.EFFICIENT_ATTENTION]):
+                o = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            assert o.shape == (1, 4, 64, 64) and torch.isfinite(o).all()
+    finally:
+        torch.backends.cudnn.allow_tf32 = orig_c
+
+
+def test_w4a16_prefill_triton_dequant_and_adapters():
+    torch.manual_seed(26)
+    x = torch.randn(32, 256) * 0.2
+    w = torch.randn(512, 256) * 0.2
+    for sym in [True, False]:
+        wp, sc, zr = s4000_ops.quantize_int4_groupwise(w.to(DEVICE, torch.bfloat16), group_size=128, symmetric=sym)
+        y = s4000_ops.w4a16_int4_linear(x.to(DEVICE, torch.bfloat16), wp, sc, zr, group_size=128)
+        w_dq = s4000_ops.ops.quant._dequant_int4_weight(wp, sc, zr, 128, torch.float32).cpu()
+        _check(y, F.linear(x, w_dq), torch.bfloat16, tag=f"w4a16_prefill_sym{sym}")
+
+    # Optional ecosystem adapters should never raise
+    assert isinstance(s4000_ops.patch_transformers(), dict)
+    assert isinstance(s4000_ops.patch_diffusers(), dict)
+
+
+def test_varlen_paged_attention_mp22():
+    fn = getattr(getattr(torch.ops, "_MUSA_FLASH_ATTN", None), "mp22_flash_attn_varlen_func", None)
+    if fn is None:
+        pytest.skip("mp22_flash_attn_varlen_func not available")
+    torch.manual_seed(27)
+    page_size = 32
+    H, D = 8, 128
+    # 2 sequences of length 32 and 64 (1 and 2 pages of size 32)
+    lens = [32, 64]
+    total_q = sum(lens)
+    total_pages = sum((l + page_size - 1) // page_size for l in lens)
+    q = torch.randn(total_q, H, D, device=DEVICE, dtype=torch.bfloat16) * 0.2
+    k_cache = torch.randn(total_pages, page_size, H, D, device=DEVICE, dtype=torch.bfloat16) * 0.2
+    v_cache = torch.randn(total_pages, page_size, H, D, device=DEVICE, dtype=torch.bfloat16) * 0.2
+    cu = torch.tensor([0, 32, 96], device=DEVICE, dtype=torch.int32)
+    seq_k = torch.tensor([32, 64], device=DEVICE, dtype=torch.int32)
+    bt = torch.tensor([[0, -1], [1, 2]], device=DEVICE, dtype=torch.int32)
+    out = s4000_ops.varlen_paged_attention(
+        q, k_cache, v_cache, cu, seq_k, bt, max_seqlen_q=64, max_seqlen_kv=64, causal=True
+    )
+    # Also verify cumulative cu_seqlens_kv [B+1] auto-conversion works
+    out2 = s4000_ops.varlen_paged_attention(
+        q, k_cache, v_cache, cu, cu, bt, max_seqlen_q=64, max_seqlen_kv=64, causal=True
+    )
+    assert torch.equal(out, out2)
+    assert out.shape == q.shape and torch.isfinite(out).all()
+    # Reference per sequence
+    refs = []
+    q_off = 0
+    for bi, l in enumerate(lens):
+        n_pg = l // page_size
+        ks = torch.cat([k_cache[bt[bi, pi]] for pi in range(n_pg)], dim=0)[:l]
+        vs = torch.cat([v_cache[bt[bi, pi]] for pi in range(n_pg)], dim=0)[:l]
+        qs = q[q_off : q_off + l]
+        r = F.scaled_dot_product_attention(
+            qs.transpose(0, 1).unsqueeze(0),
+            ks.transpose(0, 1).unsqueeze(0),
+            vs.transpose(0, 1).unsqueeze(0),
+            is_causal=True,
+        ).squeeze(0).transpose(0, 1)
+        refs.append(r)
+        q_off += l
+    _check(out, torch.cat(refs, dim=0), torch.bfloat16, tag="varlen_paged_attn")

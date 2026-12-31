@@ -798,6 +798,146 @@ def _group_norm_silu_fwd_kernel(
         tl.store(Y_ptr + base + offs, y.to(Y_ptr.dtype.element_ty), mask=m)
 
 
+@triton.jit
+def _group_norm_silu_bwd_kernel(
+    DY_ptr,
+    X_ptr,
+    W_ptr,
+    B_ptr,
+    MEAN_ptr,
+    RSTD_ptr,
+    DX_ptr,
+    DW_PART_ptr,
+    DB_PART_ptr,
+    C,
+    G,
+    C_PER_G,
+    HW,
+    HAS_WEIGHT: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    APPLY_SILU: tl.constexpr,
+    NEED_DW: tl.constexpr,
+    NEED_DB: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)  # n * G + g
+    n = pid // G
+    g = pid % G
+    group_size = C_PER_G * HW
+    base = n * C * HW + g * group_size
+    mean = tl.load(MEAN_ptr + pid)
+    rstd = tl.load(RSTD_ptr + pid)
+
+    # Pass 1: compute c1 = mean(ds * x_hat), c2 = mean(ds) over the group
+    sum_ds = 0.0
+    sum_ds_xh = 0.0
+    for start in range(0, group_size, BLOCK):
+        offs = start + tl.arange(0, BLOCK)
+        m = offs < group_size
+        c = g * C_PER_G + offs // HW
+        x = tl.load(X_ptr + base + offs, mask=m, other=0.0).to(tl.float32)
+        dy = tl.load(DY_ptr + base + offs, mask=m, other=0.0).to(tl.float32)
+        xh = tl.where(m, (x - mean) * rstd, 0.0)
+        w = tl.load(W_ptr + c, mask=m, other=0.0).to(tl.float32) if HAS_WEIGHT else 1.0
+        b = tl.load(B_ptr + c, mask=m, other=0.0).to(tl.float32) if HAS_BIAS else 0.0
+        z = xh * w + b if HAS_BIAS else (xh * w if HAS_WEIGHT else xh)
+        if APPLY_SILU:
+            sig = tl.sigmoid(z)
+            dgn = dy * (sig * (1.0 + z * (1.0 - sig)))
+        else:
+            dgn = dy
+        dgn = tl.where(m, dgn, 0.0)
+        ds = dgn * w if HAS_WEIGHT else dgn
+        sum_ds += tl.sum(ds, axis=0)
+        sum_ds_xh += tl.sum(ds * xh, axis=0)
+
+    c1 = sum_ds_xh / group_size
+    c2 = sum_ds / group_size
+
+    # Pass 2: write dx and accumulate per-(n, c) partial dw/db
+    for ch in range(0, C_PER_G):
+        c_idx = g * C_PER_G + ch
+        c_off = ch * HW
+        w = tl.load(W_ptr + c_idx).to(tl.float32) if HAS_WEIGHT else 1.0
+        b = tl.load(B_ptr + c_idx).to(tl.float32) if HAS_BIAS else 0.0
+        dw_acc = 0.0
+        db_acc = 0.0
+        for s0 in range(0, HW, BLOCK):
+            hw_o = s0 + tl.arange(0, BLOCK)
+            m = hw_o < HW
+            off = base + c_off + hw_o
+            x = tl.load(X_ptr + off, mask=m, other=0.0).to(tl.float32)
+            dy = tl.load(DY_ptr + off, mask=m, other=0.0).to(tl.float32)
+            xh = tl.where(m, (x - mean) * rstd, 0.0)
+            z = xh * w + b if HAS_BIAS else (xh * w if HAS_WEIGHT else xh)
+            if APPLY_SILU:
+                sig = tl.sigmoid(z)
+                dgn = dy * (sig * (1.0 + z * (1.0 - sig)))
+            else:
+                dgn = dy
+            dgn = tl.where(m, dgn, 0.0)
+            if NEED_DW:
+                dw_acc += tl.sum(dgn * xh, axis=0)
+            if NEED_DB:
+                db_acc += tl.sum(dgn, axis=0)
+            ds = dgn * w if HAS_WEIGHT else dgn
+            dx = (ds - c2 - xh * c1) * rstd
+            tl.store(DX_ptr + off, dx.to(DX_ptr.dtype.element_ty), mask=m)
+        if NEED_DW:
+            tl.store(DW_PART_ptr + n * C + c_idx, dw_acc)
+        if NEED_DB:
+            tl.store(DB_PART_ptr + n * C + c_idx, db_acc)
+
+
+class _GroupNormSiLUFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, num_groups: int, weight, bias, eps: float, apply_silu: bool):
+        x_c = x.contiguous()
+        N, C = x_c.shape[0], x_c.shape[1]
+        HW = x_c.numel() // (N * C)
+        y = torch.empty_like(x_c)
+        mean = torch.empty(N * num_groups, device=x.device, dtype=torch.float32)
+        rstd = torch.empty(N * num_groups, device=x.device, dtype=torch.float32)
+        has_w = weight is not None
+        has_b = bias is not None
+        w_c = weight.contiguous() if has_w else y
+        b_c = bias.contiguous() if has_b else y
+        block = 1024
+        _group_norm_silu_fwd_kernel[(N * num_groups,)](
+            x_c, w_c, b_c, y, mean, rstd, C, num_groups, C // num_groups, HW, float(eps),
+            HAS_WEIGHT=has_w, HAS_BIAS=has_b, APPLY_SILU=apply_silu,
+            BLOCK=block, num_warps=pick_num_warps(block),
+        )
+        empty = torch.empty(0, device=x.device, dtype=x.dtype)
+        ctx.save_for_backward(x_c, weight if has_w else empty, bias if has_b else empty, mean, rstd)
+        ctx.meta = (N, C, num_groups, HW, has_w, has_b, apply_silu)
+        return y
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        x_c, w_saved, b_saved, mean, rstd = ctx.saved_tensors
+        N, C, G, HW, has_w, has_b, apply_silu = ctx.meta
+        need_dw = has_w and ctx.needs_input_grad[2]
+        need_db = has_b and ctx.needs_input_grad[3]
+        dy_c = dy.contiguous()
+        dx = torch.empty_like(x_c)
+        dw_p = torch.empty((N, C), device=x_c.device, dtype=torch.float32) if need_dw else rstd
+        db_p = torch.empty((N, C), device=x_c.device, dtype=torch.float32) if need_db else rstd
+        w_c = w_saved.contiguous() if has_w else dx
+        b_c = b_saved.contiguous() if has_b else dx
+        block = 1024
+        _group_norm_silu_bwd_kernel[(N * G,)](
+            dy_c, x_c, w_c, b_c, mean, rstd, dx, dw_p, db_p,
+            C, G, C // G, HW,
+            HAS_WEIGHT=has_w, HAS_BIAS=has_b, APPLY_SILU=apply_silu,
+            NEED_DW=need_dw, NEED_DB=need_db,
+            BLOCK=block, num_warps=pick_num_warps(block),
+        )
+        dw = dw_p.sum(dim=0).to(w_saved.dtype) if need_dw else None
+        db = db_p.sum(dim=0).to(b_saved.dtype) if need_db else None
+        return dx, None, dw, db, None, None
+
+
 def group_norm_silu(
     x: torch.Tensor,
     num_groups: int,
@@ -806,25 +946,8 @@ def group_norm_silu(
     eps: float = 1e-5,
     apply_silu: bool = True,
 ) -> torch.Tensor:
-    """Fused GroupNorm (+ optional SiLU) for NCHW / NCHWD tensors."""
-    if x.device.type != "musa" or x.requires_grad or x.ndim < 3:
+    """Fused GroupNorm (+ optional SiLU) for NCHW / NCHWD tensors (fwd + bwd)."""
+    if x.device.type != "musa" or x.ndim < 3 or x.shape[1] % num_groups != 0:
         y = F.group_norm(x, num_groups, weight, bias, eps)
         return F.silu(y) if apply_silu else y
-    x_c = x.contiguous()
-    N, C = x_c.shape[0], x_c.shape[1]
-    assert C % num_groups == 0
-    HW = x_c.numel() // (N * C)
-    y = torch.empty_like(x_c)
-    mean = torch.empty(N * num_groups, device=x.device, dtype=torch.float32)
-    rstd = torch.empty(N * num_groups, device=x.device, dtype=torch.float32)
-    has_w = weight is not None
-    has_b = bias is not None
-    w_c = weight.contiguous() if has_w else y
-    b_c = bias.contiguous() if has_b else y
-    block = 1024
-    _group_norm_silu_fwd_kernel[(N * num_groups,)](
-        x_c, w_c, b_c, y, mean, rstd, C, num_groups, C // num_groups, HW, float(eps),
-        HAS_WEIGHT=has_w, HAS_BIAS=has_b, APPLY_SILU=apply_silu,
-        BLOCK=block, num_warps=pick_num_warps(block),
-    )
-    return y
+    return _GroupNormSiLUFn.apply(x, int(num_groups), weight, bias, float(eps), bool(apply_silu))

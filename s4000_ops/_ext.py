@@ -38,7 +38,7 @@ def get_native_ext() -> Optional[object]:
     os.environ.setdefault("MAX_JOBS", "4")
     try:
         return load(
-            name="s4000_ops_native_mp22_v5",
+            name="s4000_ops_native_mp22_v6",
             sources=sources,
             extra_cflags=extra_cflags,
             extra_musa_cflags=extra_musa_cflags,

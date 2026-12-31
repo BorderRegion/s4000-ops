@@ -90,6 +90,39 @@ def adaln_zero_gate_residual(
     return _AdaLNZeroGateResFn.apply(residual, x, gate)
 
 
+def conv2d_fp32_ieee(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    stride: int | tuple[int, int] = 1,
+    padding: int | tuple[int, int] = 0,
+    dilation: int | tuple[int, int] = 1,
+    groups: int = 1,
+) -> torch.Tensor:
+    """Strict IEEE FP32 conv2d bypassing muDNN's TF32 bug on MTT S4000 (max_abs ~5e-6 vs ~3.7e-3)."""
+    import torch.nn.functional as F
+
+    if input.device.type != "musa" or input.dtype != torch.float32 or groups != 1 or isinstance(padding, str):
+        return F.conv2d(input, weight, bias, stride, padding, dilation, groups)
+    s_ = (stride, stride) if isinstance(stride, int) else stride
+    p_ = (padding, padding) if isinstance(padding, int) else padding
+    d_ = (dilation, dilation) if isinstance(dilation, int) else dilation
+    B, Cin, H, W = input.shape
+    Cout, _, Kh, Kw = weight.shape
+    Hout = (H + 2 * p_[0] - d_[0] * (Kh - 1) - 1) // s_[0] + 1
+    Wout = (W + 2 * p_[1] - d_[1] * (Kw - 1) - 1) // s_[1] + 1
+    orig_tf32 = bool(torch.backends.musa.matmul.allow_tf32)
+    try:
+        torch.backends.musa.matmul.allow_tf32 = False
+        cols = F.unfold(input, kernel_size=(Kh, Kw), dilation=d_, padding=p_, stride=s_)
+        out = torch.matmul(weight.view(Cout, -1), cols).view(B, Cout, Hout, Wout)
+        if bias is not None:
+            out = out + bias.view(1, Cout, 1, 1)
+        return out
+    finally:
+        torch.backends.musa.matmul.allow_tf32 = orig_tf32
+
+
 def patchify_2d(x: torch.Tensor, patch_size: int) -> torch.Tensor:
     """Convert [B, C, H, W] -> [B, (H/p)*(W/p), C*p*p]."""
     B, C, H, W = x.shape
