@@ -5,14 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "s4000-ops"
 version = "0.3.0"
-description = "Bugfixes, missing operators, and fused MUSA/Triton kernels optimized for MTT S4000 (mp_22) LLM and DiT training and inference."
+description = "Bugfixes, missing operators, and fused MUSA/Triton kernels optimized for MTT S4000 (mp_22) LLM, MoE, and DiT training and inference."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "LicenseRef-MITNC-1.1" }
 authors = [{ name = "BorderRegion" }]
-keywords = ["musa", "s4000", "mtgpu", "triton", "pytorch", "llm", "dit", "kernels", "quantization"]
+keywords = ["musa", "s4000", "mtgpu", "triton", "pytorch", "llm", "dit", "moe", "kernels", "quantization"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "Programming Language :: Python :: 3",
@@ -21,12 +21,22 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 
+[project.urls]
+Homepage = "https://github.com/BorderRegion/s4000-ops"
+Repository = "https://github.com/BorderRegion/s4000-ops"
+Issues = "https://github.com/BorderRegion/s4000-ops/issues"
+Changelog = "https://github.com/BorderRegion/s4000-ops/blob/main/CHANGELOG.md"
+
 [project.optional-dependencies]
-dev = ["pytest>=7.0"]
+dev = ["pytest>=7.0", "pillow>=10.0"]
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["s4000_ops*"]
 
 [tool.setuptools.package-data]
-s4000_ops = ["csrc/*.mu", "csrc/*.cpp", "csrc/*.h"]
+s4000_ops = ["py.typed", "csrc/*.mu", "csrc/*.cpp", "csrc/*.h"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
