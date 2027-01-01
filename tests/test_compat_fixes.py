@@ -279,3 +279,234 @@ def test_sdpa_efficient_and_flash_standalone_backends():
             check_close(out, ref, torch.bfloat16, tag=f"sdpa_flash_only_d{D}")
             if grad:
                 check_close(qm.grad, q.grad, torch.bfloat16, is_bwd=True, tag=f"sdpa_flash_dq_d{D}")
+
+
+def test_fp64_matmul_linear_einsum_family():
+    torch.manual_seed(46)
+    a = torch.randn(19, 25, dtype=torch.float64)
+    b = torch.randn(25, 13, dtype=torch.float64)
+    c = torch.randn(19, 13, dtype=torch.float64)
+    v = torch.randn(25, dtype=torch.float64)
+    v_out = torch.randn(19, dtype=torch.float64)
+    ba = torch.randn(3, 17, 23, dtype=torch.float64)
+    bb = torch.randn(3, 23, 11, dtype=torch.float64)
+    bc = torch.randn(3, 17, 11, dtype=torch.float64)
+    w = torch.randn(13, 25, dtype=torch.float64)
+    bias = torch.randn(13, dtype=torch.float64)
+
+    with s4000_ops.patched_context():
+        # 1. addmm (with alpha/beta + backward)
+        c0, a0, b0 = c.clone().requires_grad_(True), a.clone().requires_grad_(True), b.clone().requires_grad_(True)
+        r0 = torch.addmm(c0, a0, b0, beta=0.5, alpha=1.25)
+        g = torch.randn_like(r0)
+        r0.backward(g)
+        cm, am, bm = c.to(DEVICE).requires_grad_(True), a.to(DEVICE).requires_grad_(True), b.to(DEVICE).requires_grad_(True)
+        rm = torch.addmm(cm, am, bm, beta=0.5, alpha=1.25)
+        rm.backward(g.to(DEVICE))
+        assert (rm.detach().cpu() - r0.detach()).abs().max().item() < 1e-11
+        assert (cm.grad.cpu() - c0.grad).abs().max().item() < 1e-11
+        assert (am.grad.cpu() - a0.grad).abs().max().item() < 1e-11
+        assert (bm.grad.cpu() - b0.grad).abs().max().item() < 1e-11
+
+        # 2. bmm & baddbmm & 3D matmul (fwd + bwd)
+        ba0, bb0, bc0 = ba.clone().requires_grad_(True), bb.clone().requires_grad_(True), bc.clone().requires_grad_(True)
+        rb0 = torch.baddbmm(bc0, ba0, bb0, beta=0.75, alpha=0.5) + torch.bmm(ba0, bb0) + (ba0 @ bb0)
+        gb = torch.randn_like(rb0)
+        rb0.backward(gb)
+        bam, bbm, bcm = ba.to(DEVICE).requires_grad_(True), bb.to(DEVICE).requires_grad_(True), bc.to(DEVICE).requires_grad_(True)
+        rbm = torch.baddbmm(bcm, bam, bbm, beta=0.75, alpha=0.5) + torch.bmm(bam, bbm) + (bam @ bbm)
+        rbm.backward(gb.to(DEVICE))
+        assert (rbm.detach().cpu() - rb0.detach()).abs().max().item() < 1e-11
+        assert (bam.grad.cpu() - ba0.grad).abs().max().item() < 1e-11
+        assert (bbm.grad.cpu() - bb0.grad).abs().max().item() < 1e-11
+        assert (bcm.grad.cpu() - bc0.grad).abs().max().item() < 1e-11
+
+        # 3. mv, addmv, dot
+        assert (torch.mv(a.to(DEVICE), v.to(DEVICE)).cpu() - torch.mv(a, v)).abs().max().item() < 1e-12
+        assert (
+            torch.addmv(v_out.to(DEVICE), a.to(DEVICE), v.to(DEVICE), beta=0.3, alpha=1.7).cpu()
+            - torch.addmv(v_out, a, v, beta=0.3, alpha=1.7)
+        ).abs().max().item() < 1e-12
+        assert abs(torch.dot(v.to(DEVICE), v.to(DEVICE)).item() - torch.dot(v, v).item()) < 1e-12
+
+        # 4. F.linear & nn.Linear in FP64 (2D & 3D, with bias, fwd + bwd)
+        x3 = torch.randn(2, 7, 25, dtype=torch.float64)
+        lin_ref = F.linear(x3, w, bias)
+        lin_out = F.linear(x3.to(DEVICE), w.to(DEVICE), bias.to(DEVICE))
+        assert (lin_out.cpu() - lin_ref).abs().max().item() < 1e-12
+        mod = nn.Linear(25, 13, dtype=torch.float64).to(DEVICE)
+        y_mod = mod(x3.to(DEVICE))
+        assert y_mod.shape == (2, 7, 13) and torch.isfinite(y_mod).all()
+
+        # 5. einsum (bmm, attention, trace, outer, ellipsis, 3-operand, implicit, fwd + bwd)
+        q = torch.randn(2, 4, 8, 12, dtype=torch.float64)
+        k = torch.randn(2, 4, 9, 12, dtype=torch.float64)
+        sq = torch.randn(3, 10, 10, dtype=torch.float64)
+        p1 = torch.randn(5, 7, dtype=torch.float64)
+        p2 = torch.randn(7, 6, dtype=torch.float64)
+        p3 = torch.randn(6, 4, dtype=torch.float64)
+        cases = [
+            ("bik,bkj->bij", [ba, bb]),
+            ("bhqd,bhkd->bhqk", [q, k]),
+            ("bii->b", [sq]),
+            ("i,j->ij", [v[:8], v[:5]]),
+            ("...ij,...jk->...ik", [ba, bb]),
+            ("ij,jk,kl->il", [p1, p2, p3]),
+            ("ij,jk", [p1, p2]),
+        ]
+        for eq, ops in cases:
+            ops0 = [t.clone().requires_grad_(True) for t in ops]
+            e0 = torch.einsum(eq, *ops0)
+            ge = torch.randn_like(e0)
+            e0.backward(ge)
+            opsm = [t.to(DEVICE).detach().requires_grad_(True) for t in ops]
+            em = torch.einsum(eq, *opsm)
+            em.backward(ge.to(DEVICE))
+            assert (em.detach().cpu() - e0.detach()).abs().max().item() < 1e-11, f"einsum {eq} fwd"
+            for o0, om in zip(ops0, opsm):
+                assert (om.grad.cpu() - o0.grad).abs().max().item() < 1e-11, f"einsum {eq} bwd"
+
+
+def test_fp64_reductions_and_selection():
+    torch.manual_seed(47)
+    x = torch.randn(4, 37, dtype=torch.float64)
+    y = torch.randn(4, 37, dtype=torch.float64)
+    g = torch.randn(4, dtype=torch.float64)
+
+    with s4000_ops.patched_context():
+        # argmax / argmin (dim and global None, keepdim)
+        assert torch.equal(torch.argmax(x.to(DEVICE), dim=-1).cpu(), torch.argmax(x, dim=-1))
+        assert torch.equal(torch.argmax(x.to(DEVICE), dim=0, keepdim=True).cpu(), torch.argmax(x, dim=0, keepdim=True))
+        assert torch.equal(torch.argmax(x.to(DEVICE)).cpu(), torch.argmax(x))
+        assert torch.equal(torch.argmin(x.to(DEVICE), dim=-1).cpu(), torch.argmin(x, dim=-1))
+        assert torch.equal(torch.argmin(x.to(DEVICE)).cpu(), torch.argmin(x))
+
+        # max(dim) / min(dim) fwd + bwd
+        for fn_name in ("max", "min"):
+            fn = getattr(torch, fn_name)
+            x0 = x.clone().requires_grad_(True)
+            v0, i0 = fn(x0, dim=-1)
+            v0.backward(g)
+            xm = x.to(DEVICE).detach().requires_grad_(True)
+            vm, im = fn(xm, dim=-1)
+            vm.backward(g.to(DEVICE))
+            assert torch.equal(vm.detach().cpu(), v0.detach())
+            assert torch.equal(im.cpu(), i0)
+            assert (xm.grad.cpu() - x0.grad).abs().max().item() < 1e-12
+
+        # maximum / minimum fwd + bwd
+        for fn_name in ("maximum", "minimum"):
+            fn = getattr(torch, fn_name)
+            x0, y0 = x.clone().requires_grad_(True), y.clone().requires_grad_(True)
+            r0 = fn(x0, y0)
+            gm = torch.randn_like(r0)
+            r0.backward(gm)
+            xm, ym = x.to(DEVICE).detach().requires_grad_(True), y.to(DEVICE).detach().requires_grad_(True)
+            rm = fn(xm, ym)
+            rm.backward(gm.to(DEVICE))
+            assert torch.equal(rm.detach().cpu(), r0.detach())
+            assert (xm.grad.cpu() - x0.grad).abs().max().item() < 1e-12
+            assert (ym.grad.cpu() - y0.grad).abs().max().item() < 1e-12
+
+        # topk (largest=True/False, fwd + bwd)
+        for largest in (True, False):
+            x0 = x.clone().requires_grad_(True)
+            tv0, ti0 = torch.topk(x0, 7, dim=-1, largest=largest)
+            gt = torch.randn_like(tv0)
+            tv0.backward(gt)
+            xm = x.to(DEVICE).detach().requires_grad_(True)
+            tvm, tim = torch.topk(xm, 7, dim=-1, largest=largest)
+            tvm.backward(gt.to(DEVICE))
+            assert torch.equal(tvm.detach().cpu(), tv0.detach())
+            assert torch.equal(tim.cpu(), ti0)
+            assert (xm.grad.cpu() - x0.grad).abs().max().item() < 1e-12
+
+        # logsumexp (single dim & multi-dim tuple, keepdim, fwd + bwd)
+        x3 = torch.randn(2, 5, 19, dtype=torch.float64)
+        for dim, kd in [(-1, False), ((1, 2), True), (0, False)]:
+            x0 = x3.clone().requires_grad_(True)
+            l0 = torch.logsumexp(x0, dim=dim, keepdim=kd)
+            gl = torch.randn_like(l0)
+            l0.backward(gl)
+            xm = x3.to(DEVICE).detach().requires_grad_(True)
+            lm = torch.logsumexp(xm, dim=dim, keepdim=kd)
+            lm.backward(gl.to(DEVICE))
+            assert (lm.detach().cpu() - l0.detach()).abs().max().item() < 1e-12
+            assert (xm.grad.cpu() - x0.grad).abs().max().item() < 1e-11
+
+
+@pytest.mark.parametrize("dt", [torch.float32, torch.float64])
+def test_linalg_pinv_and_matrix_rank_fp32_fp64(dt):
+    torch.manual_seed(48)
+    tol_val = 1e-4 if dt == torch.float32 else 1e-10
+    with s4000_ops.patched_context():
+        # Full-rank rectangular + batched + rank-deficient + hermitian
+        A = torch.randn(12, 8, dtype=dt)
+        Ab = torch.randn(3, 8, 12, dtype=dt)
+        u = torch.randn(10, 4, dtype=dt)
+        v = torch.randn(4, 10, dtype=dt)
+        A_low = u @ v  # exact rank 4
+        H = torch.randn(10, 10, dtype=dt)
+        H = 0.5 * (H + H.T) + 2.0 * torch.eye(10, dtype=dt)
+
+        for M, herm in [(A, False), (Ab, False), (A_low, False), (H, True)]:
+            ref_rank = torch.linalg.matrix_rank(M, hermitian=herm)
+            out_rank = torch.linalg.matrix_rank(M.to(DEVICE), hermitian=herm).cpu()
+            assert torch.equal(out_rank, ref_rank), f"matrix_rank mismatch {dt} herm={herm}"
+
+            ref_pinv = torch.linalg.pinv(M, hermitian=herm)
+            out_pinv = torch.linalg.pinv(M.to(DEVICE), hermitian=herm).cpu()
+            assert (out_pinv - ref_pinv).abs().max().item() < tol_val, (
+                f"pinv err {dt} herm={herm}: {(out_pinv - ref_pinv).abs().max().item():.3e}"
+            )
+
+        # Autograd check on well-conditioned matrix
+        A0 = A.clone().requires_grad_(True)
+        p0 = torch.linalg.pinv(A0)
+        gp = torch.randn_like(p0) * 0.1
+        p0.backward(gp)
+        Am = A.to(DEVICE).detach().requires_grad_(True)
+        pm = torch.linalg.pinv(Am)
+        pm.backward(gp.to(DEVICE))
+        assert (Am.grad.cpu() - A0.grad).abs().max().item() < tol_val * 5
+
+
+def test_fp64_linalg_slogdet_and_matrix_exp():
+    torch.manual_seed(49)
+    with s4000_ops.patched_context():
+        # Batched well-conditioned matrices (both positive and negative determinants)
+        A = torch.randn(3, 12, 12, dtype=torch.float64) * 0.5 + 1.5 * torch.eye(12, dtype=torch.float64)
+        A[1, 0] = -A[1, 0]  # flip sign of det for batch 1
+
+        # slogdet fwd + bwd
+        A0 = A.clone().requires_grad_(True)
+        s0, l0 = torch.linalg.slogdet(A0)
+        gl = torch.randn_like(l0)
+        l0.backward(gl)
+        Am = A.to(DEVICE).detach().requires_grad_(True)
+        sm, lm = torch.linalg.slogdet(Am)
+        lm.backward(gl.to(DEVICE))
+        assert torch.equal(sm.detach().cpu(), s0.detach())
+        assert (lm.detach().cpu() - l0.detach()).abs().max().item() < 1e-11
+        assert (Am.grad.cpu() - A0.grad).abs().max().item() < 1e-10
+
+        # Singular matrix -> sign == 0, logabsdet == -inf
+        As = A[0].clone()
+        As[3] = As[2]
+        ss, ls = torch.linalg.slogdet(As.to(DEVICE))
+        assert ss.item() == 0.0 and ls.item() == float("-inf")
+
+        # matrix_exp (small norm & large norm requiring scaling-and-squaring, fwd + bwd)
+        for scale in [0.1, 2.5]:
+            M = (torch.randn(2, 10, 10, dtype=torch.float64) * scale)
+            M0 = M.clone().requires_grad_(True)
+            e0 = torch.linalg.matrix_exp(M0)
+            ge = torch.randn_like(e0) * 0.01
+            e0.backward(ge)
+            Mm = M.to(DEVICE).detach().requires_grad_(True)
+            em = torch.linalg.matrix_exp(Mm)
+            em.backward(ge.to(DEVICE))
+            rel = (em.detach().cpu() - e0.detach()).abs().max().item() / max(1.0, e0.detach().abs().max().item())
+            assert rel < 1e-11, f"matrix_exp scale={scale} fwd rel={rel:.3e}"
+            rel_g = (Mm.grad.cpu() - M0.grad).abs().max().item() / max(1.0, M0.grad.abs().max().item())
+            assert rel_g < 1e-10, f"matrix_exp scale={scale} bwd rel={rel_g:.3e}"

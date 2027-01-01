@@ -769,3 +769,670 @@ def fp64_where(cond: torch.Tensor, a: Union[torch.Tensor, float, int], b: Union[
     if not isinstance(b, torch.Tensor):
         b = torch.tensor(b, device=cond.device, dtype=torch.float64)
     return _FP64WhereFn.apply(cond, a.to(torch.float64), b.to(torch.float64))
+
+
+def _reduce_grad_to_shape(g: torch.Tensor, target_shape: Tuple[int, ...]) -> torch.Tensor:
+    while g.ndim > len(target_shape):
+        g = g.sum(dim=0)
+    for d, s in enumerate(target_shape):
+        if s == 1 and g.shape[d] != 1:
+            g = g.sum(dim=d, keepdim=True)
+    return g
+
+
+class _FP64BinaryMinMaxFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a: torch.Tensor, b: torch.Tensor, is_min: bool):
+        ab, bb = torch.broadcast_tensors(a, b)
+        ext = get_native_ext()
+        if ext is not None:
+            out = ext.fp64_binary_minmax(ab.contiguous(), bb.contiguous(), bool(is_min))
+        else:
+            fn = torch.minimum if is_min else torch.maximum
+            out = fn(ab.cpu(), bb.cpu()).to(a.device)
+        ctx.save_for_backward(ab, bb)
+        ctx.meta = (tuple(a.shape), tuple(b.shape), bool(is_min))
+        return out
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        ab, bb = ctx.saved_tensors
+        a_shape, b_shape, is_min = ctx.meta
+        eq = (ab == bb).to(torch.float64)
+        a_wins = ((ab < bb) if is_min else (ab > bb)).to(torch.float64) + 0.5 * eq
+        b_wins = ((bb < ab) if is_min else (bb > ab)).to(torch.float64) + 0.5 * eq
+        da = _reduce_grad_to_shape(dy * a_wins, a_shape) if ctx.needs_input_grad[0] else None
+        db = _reduce_grad_to_shape(dy * b_wins, b_shape) if ctx.needs_input_grad[1] else None
+        return da, db, None
+
+
+def fp64_maximum(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return _FP64BinaryMinMaxFn.apply(a.to(torch.float64), b.to(torch.float64), False)
+
+
+def fp64_minimum(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return _FP64BinaryMinMaxFn.apply(a.to(torch.float64), b.to(torch.float64), True)
+
+
+# ===========================================================================
+# 5. Native IEEE FP64 Linear Algebra & Matmul Family (bmm, addmm, baddbmm, mv, linear, einsum)
+# ===========================================================================
+
+class _FP64BmmFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a: torch.Tensor, b: torch.Tensor):
+        ext = get_native_ext()
+        if ext is not None:
+            out = ext.fp64_bmm(a.contiguous(), b.contiguous())
+        else:
+            out = torch.bmm(a.cpu(), b.cpu()).to(a.device)
+        ctx.save_for_backward(a, b)
+        return out
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        a, b = ctx.saved_tensors
+        da = _FP64BmmFn.apply(dy, b.transpose(-1, -2)) if ctx.needs_input_grad[0] else None
+        db = _FP64BmmFn.apply(a.transpose(-1, -2), dy) if ctx.needs_input_grad[1] else None
+        return da, db
+
+
+def fp64_bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Native IEEE FP64 batched matmul [B, M, K] @ [B, K, N] -> [B, M, N] on MUSA (fwd + bwd)."""
+    if a.device.type != "musa":
+        return torch.bmm(a, b)
+    return _FP64BmmFn.apply(a, b)
+
+
+def fp64_matmul(a: torch.Tensor, b: torch.Tensor, *, orig_mm=None) -> torch.Tensor:
+    """Full PyTorch-compatible IEEE FP64 matmul (1D/2D/ND broadcast) on MTT S4000 (fwd + bwd)."""
+    if a.device.type != "musa":
+        return torch.matmul(a, b)
+    da, db = a.ndim, b.ndim
+    if da == 1 and db == 1:
+        return (a * b).sum()
+    if da == 2 and db == 2:
+        if orig_mm is not None:
+            return orig_mm(a, b)
+        return fp64_bmm(a.unsqueeze(0), b.unsqueeze(0)).squeeze(0)
+    if da == 1 and db == 2:
+        return fp64_matmul(a.unsqueeze(0), b, orig_mm=orig_mm).squeeze(0)
+    if da == 2 and db == 1:
+        return fp64_matmul(a, b.unsqueeze(1), orig_mm=orig_mm).squeeze(1)
+    squeeze_a = da == 1
+    squeeze_b = db == 1
+    a_ = a.unsqueeze(0) if squeeze_a else a
+    b_ = b.unsqueeze(-1) if squeeze_b else b
+    batch_shape = torch.broadcast_shapes(a_.shape[:-2], b_.shape[:-2])
+    M, K = a_.shape[-2], a_.shape[-1]
+    K2, N = b_.shape[-2], b_.shape[-1]
+    assert K == K2, f"fp64_matmul shape mismatch: {tuple(a.shape)} vs {tuple(b.shape)}"
+    a_exp = a_.expand(*batch_shape, M, K).reshape(-1, M, K)
+    b_exp = b_.expand(*batch_shape, K, N).reshape(-1, K, N)
+    out = fp64_bmm(a_exp, b_exp).view(*batch_shape, M, N)
+    if squeeze_a:
+        out = out.squeeze(-2)
+    if squeeze_b:
+        out = out.squeeze(-1)
+    return out
+
+
+def fp64_dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return (a * b).sum()
+
+
+def fp64_mv(mat: torch.Tensor, vec: torch.Tensor, *, orig_mm=None) -> torch.Tensor:
+    return fp64_matmul(mat, vec.unsqueeze(-1), orig_mm=orig_mm).squeeze(-1)
+
+
+def fp64_addmm(
+    input: torch.Tensor,
+    mat1: torch.Tensor,
+    mat2: torch.Tensor,
+    *,
+    beta: float = 1.0,
+    alpha: float = 1.0,
+    orig_mm=None,
+) -> torch.Tensor:
+    prod = fp64_matmul(mat1, mat2, orig_mm=orig_mm)
+    if alpha != 1.0:
+        prod = prod * float(alpha)
+    if beta == 0.0:
+        return prod
+    base = input * float(beta) if beta != 1.0 else input
+    return base + prod
+
+
+def fp64_baddbmm(
+    input: torch.Tensor,
+    batch1: torch.Tensor,
+    batch2: torch.Tensor,
+    *,
+    beta: float = 1.0,
+    alpha: float = 1.0,
+) -> torch.Tensor:
+    prod = fp64_bmm(batch1, batch2)
+    if alpha != 1.0:
+        prod = prod * float(alpha)
+    if beta == 0.0:
+        return prod
+    base = input * float(beta) if beta != 1.0 else input
+    return base + prod
+
+
+def fp64_addmv(
+    input: torch.Tensor,
+    mat: torch.Tensor,
+    vec: torch.Tensor,
+    *,
+    beta: float = 1.0,
+    alpha: float = 1.0,
+    orig_mm=None,
+) -> torch.Tensor:
+    prod = fp64_mv(mat, vec, orig_mm=orig_mm)
+    if alpha != 1.0:
+        prod = prod * float(alpha)
+    if beta == 0.0:
+        return prod
+    base = input * float(beta) if beta != 1.0 else input
+    return base + prod
+
+
+def fp64_linear(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    *,
+    orig_mm=None,
+) -> torch.Tensor:
+    out = fp64_matmul(input, weight.t(), orig_mm=orig_mm)
+    if bias is not None:
+        out = out + bias
+    return out
+
+
+def _simplify_einsum_operand(t: torch.Tensor, labels: list[str], keep_labels: set[str]) -> Tuple[torch.Tensor, list[str]]:
+    # Handle repeated indices within a single operand via torch.diagonal (exact on MUSA FP64)
+    seen: dict[str, int] = {}
+    i = 0
+    while i < len(labels):
+        lbl = labels[i]
+        if lbl in seen:
+            first = seen[lbl]
+            # diagonal appends the diagonal axis to the end
+            t = torch.diagonal(t, dim1=first, dim2=i)
+            labels.pop(i)
+            labels.pop(first)
+            labels.append(lbl)
+            seen = {}
+            i = 0
+        else:
+            seen[lbl] = i
+            i += 1
+    # Sum out labels unique to this operand that aren't needed later
+    sum_dims = [idx for idx, lbl in enumerate(labels) if lbl not in keep_labels]
+    if sum_dims:
+        t = t.sum(dim=sum_dims)
+        labels = [lbl for idx, lbl in enumerate(labels) if idx not in set(sum_dims)]
+    return t, labels
+
+
+def fp64_einsum(equation: str, *operands) -> torch.Tensor:
+    """100% GPU-resident IEEE FP64 einsum via diagonal/sum/permute + fp64_bmm (fwd + bwd)."""
+    if len(operands) == 1 and isinstance(operands[0], (list, tuple)):
+        ops = list(operands[0])
+    else:
+        ops = list(operands)
+    eq = equation.replace(" ", "")
+    if "->" in eq:
+        lhs, rhs = eq.split("->")
+        explicit_out = True
+    else:
+        lhs, rhs = eq, ""
+        explicit_out = False
+    in_specs = lhs.split(",")
+    if len(in_specs) != len(ops):
+        raise RuntimeError(f"einsum(): expected {len(in_specs)} operands, got {len(ops)}")
+
+    # Expand ellipsis '...' across all operands using broadcast_shapes
+    ell_shapes = []
+    for spec, op in zip(in_specs, ops):
+        if "..." in spec:
+            n_named = len(spec.replace("...", ""))
+            n_ell = op.ndim - n_named
+            if n_ell < 0:
+                raise RuntimeError(f"einsum(): operand has {op.ndim} dims, spec '{spec}' needs >= {n_named}")
+            idx = spec.index("...")
+            ell_shapes.append(op.shape[idx : idx + n_ell])
+    ell_bcast = tuple(torch.broadcast_shapes(*ell_shapes)) if ell_shapes else ()
+    ell_labels = [f"__ell_{k}" for k in range(len(ell_bcast))]
+
+    op_labels: list[list[str]] = []
+    op_tensors: list[torch.Tensor] = []
+    for spec, op in zip(in_specs, ops):
+        if "..." in spec:
+            pre, post = spec.split("...", 1)
+            n_ell = op.ndim - len(pre) - len(post)
+            pad = len(ell_bcast) - n_ell
+            if pad > 0:
+                new_shape = op.shape[: len(pre)] + (1,) * pad + op.shape[len(pre) :]
+                op = op.reshape(new_shape)
+            op_labels.append(list(pre) + list(ell_labels) + list(post))
+        else:
+            if op.ndim != len(spec):
+                raise RuntimeError(f"einsum(): operand ndim {op.ndim} != spec '{spec}'")
+            op_labels.append(list(spec))
+        op_tensors.append(op)
+
+    if explicit_out:
+        if "..." in rhs:
+            pre, post = rhs.split("...", 1)
+            out_labels = list(pre) + list(ell_labels) + list(post)
+        else:
+            out_labels = list(rhs)
+    else:
+        counts: dict[str, int] = {}
+        for lbls in op_labels:
+            for l in lbls:
+                counts[l] = counts.get(l, 0) + 1
+        named_unique = sorted(l for l, c in counts.items() if c == 1 and not l.startswith("__ell_"))
+        out_labels = (list(ell_labels) if ell_shapes else []) + named_unique
+
+    # Simplify each operand independently first
+    n_ops = len(op_tensors)
+    for idx in range(n_ops):
+        needed = set(out_labels)
+        for j in range(n_ops):
+            if j != idx:
+                needed.update(op_labels[j])
+        op_tensors[idx], op_labels[idx] = _simplify_einsum_operand(op_tensors[idx], op_labels[idx], needed)
+
+    cur_t, cur_l = op_tensors[0], op_labels[0]
+    for step in range(1, n_ops):
+        nxt_t, nxt_l = op_tensors[step], op_labels[step]
+        needed_later = set(out_labels)
+        for j in range(step + 1, n_ops):
+            needed_later.update(op_labels[j])
+
+        cur_set, nxt_set = set(cur_l), set(nxt_l)
+        shared = [l for l in cur_l if l in nxt_set]
+        batch = [l for l in shared if l in needed_later]
+        contract = [l for l in shared if l not in needed_later]
+        left = [l for l in cur_l if l not in nxt_set and l in needed_later]
+        right = [l for l in nxt_l if l not in cur_set and l in needed_later]
+
+        # Resolve broadcast sizes for shared dimensions (batch + contract)
+        cur_dim_map = {l: cur_t.shape[i] for i, l in enumerate(cur_l)}
+        nxt_dim_map = {l: nxt_t.shape[i] for i, l in enumerate(nxt_l)}
+        dim_size: dict[str, int] = {}
+        for l in batch + contract:
+            s1, s2 = cur_dim_map[l], nxt_dim_map[l]
+            if s1 != s2:
+                if s1 == 1:
+                    dim_size[l] = s2
+                elif s2 == 1:
+                    dim_size[l] = s1
+                else:
+                    raise RuntimeError(f"einsum(): dimension mismatch for '{l}': {s1} vs {s2}")
+            else:
+                dim_size[l] = s1
+        for l in left:
+            dim_size[l] = cur_dim_map[l]
+        for l in right:
+            dim_size[l] = nxt_dim_map[l]
+
+        # Permute & broadcast cur to (batch, left, contract)
+        cur_order = batch + left + contract
+        cur_perm = [cur_l.index(l) for l in cur_order]
+        ct = cur_t.permute(cur_perm) if cur_perm != list(range(len(cur_l))) else cur_t
+        cur_target = tuple(dim_size[l] for l in cur_order)
+        if tuple(ct.shape) != cur_target:
+            ct = ct.expand(cur_target)
+
+        # Permute & broadcast nxt to (batch, contract, right)
+        nxt_order = batch + contract + right
+        nxt_perm = [nxt_l.index(l) for l in nxt_order]
+        nt = nxt_t.permute(nxt_perm) if nxt_perm != list(range(len(nxt_l))) else nxt_t
+        nxt_target = tuple(dim_size[l] for l in nxt_order)
+        if tuple(nt.shape) != nxt_target:
+            nt = nt.expand(nxt_target)
+
+        B = math.prod(dim_size[l] for l in batch) if batch else 1
+        M = math.prod(dim_size[l] for l in left) if left else 1
+        K = math.prod(dim_size[l] for l in contract) if contract else 1
+        N = math.prod(dim_size[l] for l in right) if right else 1
+
+        out_3d = fp64_bmm(ct.reshape(B, M, K), nt.reshape(B, K, N))
+        res_labels = batch + left + right
+        res_shape = tuple(dim_size[l] for l in res_labels)
+        cur_t = out_3d.reshape(res_shape)
+        cur_l = res_labels
+
+    # Final permutation / sum to exact out_labels
+    extra = [i for i, l in enumerate(cur_l) if l not in set(out_labels)]
+    if extra:
+        cur_t = cur_t.sum(dim=extra)
+        cur_l = [l for i, l in enumerate(cur_l) if i not in set(extra)]
+    if cur_l != out_labels:
+        perm = [cur_l.index(l) for l in out_labels]
+        cur_t = cur_t.permute(perm)
+    return cur_t.contiguous()
+
+
+# ===========================================================================
+# 6. Native IEEE FP64 Reductions & Selection (argmax, argmin, max/min(dim), topk, logsumexp)
+# ===========================================================================
+
+def _fp64_minmax_dim(x: torch.Tensor, dim: int, keepdim: bool, is_min: bool):
+    d = dim % x.ndim
+    xt = x.movedim(d, -1).contiguous()
+    orig_shape = xt.shape
+    N = orig_shape[-1]
+    ext = get_native_ext()
+    if ext is not None:
+        _, idx_flat = ext.fp64_minmax_lastdim(xt.reshape(-1, N), bool(is_min))
+    else:
+        fn = torch.min if is_min else torch.max
+        _, idx_flat = fn(xt.reshape(-1, N).cpu(), dim=-1)
+        idx_flat = idx_flat.to(x.device)
+    idx_shape = orig_shape[:-1]
+    idxs = idx_flat.view(idx_shape)
+    # Gather values from original x so PyTorch autograd computes exact gradients!
+    vals = torch.gather(x, d, idxs.unsqueeze(d))
+    if keepdim:
+        idxs = idxs.unsqueeze(d)
+    else:
+        vals = vals.squeeze(d)
+    return vals, idxs
+
+
+def fp64_argmax(x: torch.Tensor, dim: Optional[int] = None, keepdim: bool = False) -> torch.Tensor:
+    if x.device.type != "musa":
+        return torch.argmax(x, dim=dim, keepdim=keepdim)
+    if dim is None:
+        _, idxs = _fp64_minmax_dim(x.reshape(1, -1), dim=-1, keepdim=False, is_min=False)
+        return idxs.squeeze(0)
+    _, idxs = _fp64_minmax_dim(x, dim=int(dim), keepdim=bool(keepdim), is_min=False)
+    return idxs
+
+
+def fp64_argmin(x: torch.Tensor, dim: Optional[int] = None, keepdim: bool = False) -> torch.Tensor:
+    if x.device.type != "musa":
+        return torch.argmin(x, dim=dim, keepdim=keepdim)
+    if dim is None:
+        _, idxs = _fp64_minmax_dim(x.reshape(1, -1), dim=-1, keepdim=False, is_min=True)
+        return idxs.squeeze(0)
+    _, idxs = _fp64_minmax_dim(x, dim=int(dim), keepdim=bool(keepdim), is_min=True)
+    return idxs
+
+
+def fp64_max_dim(x: torch.Tensor, dim: int, keepdim: bool = False):
+    vals, idxs = _fp64_minmax_dim(x, dim=int(dim), keepdim=bool(keepdim), is_min=False)
+    return torch.return_types.max((vals, idxs))
+
+
+def fp64_min_dim(x: torch.Tensor, dim: int, keepdim: bool = False):
+    vals, idxs = _fp64_minmax_dim(x, dim=int(dim), keepdim=bool(keepdim), is_min=True)
+    return torch.return_types.min((vals, idxs))
+
+
+def fp64_topk(
+    x: torch.Tensor,
+    k: int,
+    dim: int = -1,
+    largest: bool = True,
+    sorted: bool = True,
+    *,
+    orig_sort=None,
+):
+    """100% GPU-resident IEEE FP64 topk (fwd + exact autograd bwd)."""
+    d = dim % x.ndim
+    res = stable_sort(x, dim=d, descending=bool(largest), orig_sort=orig_sort)
+    vals = res.values.narrow(d, 0, int(k)).contiguous()
+    idxs = res.indices.narrow(d, 0, int(k)).contiguous()
+    return torch.return_types.topk((vals, idxs))
+
+
+class _FP64LogSumExpFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x_2d: torch.Tensor):
+        ext = get_native_ext()
+        if ext is not None:
+            lse = ext.fp64_logsumexp_lastdim(x_2d.contiguous())
+        else:
+            lse = torch.logsumexp(x_2d.cpu(), dim=-1).to(x_2d.device)
+        ctx.save_for_backward(x_2d, lse)
+        return lse
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        x_2d, lse = ctx.saved_tensors
+        p = _fp64_raw(x_2d - lse.unsqueeze(-1), "exp")
+        return dy.unsqueeze(-1) * p
+
+
+def fp64_logsumexp(x: torch.Tensor, dim: Union[int, Sequence[int]], keepdim: bool = False) -> torch.Tensor:
+    """100% GPU-resident IEEE FP64 logsumexp supporting single or multi-dim tuples (fwd + bwd)."""
+    if isinstance(dim, int):
+        dims = (dim % x.ndim,)
+    else:
+        dims = tuple(sorted(set(d % x.ndim for d in dim)))
+    if len(dims) == 0:
+        return x.clone()
+    keep_dims = [d for d in range(x.ndim) if d not in dims]
+    perm = keep_dims + list(dims)
+    xp = x.permute(perm).contiguous()
+    keep_shape = [x.shape[d] for d in keep_dims]
+    N = math.prod(x.shape[d] for d in dims)
+    R = math.prod(keep_shape) if keep_shape else 1
+    lse = _FP64LogSumExpFn.apply(xp.reshape(R, N))
+    if keepdim:
+        out_shape = [1 if d in dims else x.shape[d] for d in range(x.ndim)]
+        return lse.view(out_shape)
+    return lse.view(keep_shape) if keep_shape else lse.reshape(())
+
+
+# ===========================================================================
+# 7. GPU torch.linalg Fixes (FP32+FP64 pinv & matrix_rank; FP64 slogdet & matrix_exp)
+# ===========================================================================
+
+def _linalg_tol_tensor(val, ref: torch.Tensor) -> torch.Tensor:
+    if isinstance(val, torch.Tensor):
+        return val.to(device=ref.device, dtype=ref.dtype)
+    return torch.tensor(float(val), device=ref.device, dtype=ref.dtype)
+
+
+def _linalg_compute_threshold(
+    S: torch.Tensor,
+    m: int,
+    n: int,
+    atol,
+    rtol,
+) -> torch.Tensor:
+    dt = S.dtype
+    eps = torch.finfo(dt).eps
+    if atol is None and rtol is None:
+        atol_v = 0.0
+        rtol_v = max(m, n) * eps
+    elif atol is not None and rtol is None:
+        atol_v = atol
+        rtol_v = 0.0
+    elif atol is None and rtol is not None:
+        atol_v = 0.0
+        rtol_v = rtol
+    else:
+        atol_v = atol
+        rtol_v = rtol
+
+    max_s = S.amax(dim=-1, keepdim=True)
+    atol_t = _linalg_tol_tensor(atol_v, S)
+    rtol_t = _linalg_tol_tensor(rtol_v, S)
+    if atol_t.ndim > 0 and atol_t.ndim < max_s.ndim:
+        atol_t = atol_t.unsqueeze(-1)
+    if rtol_t.ndim > 0 and rtol_t.ndim < max_s.ndim:
+        rtol_t = rtol_t.unsqueeze(-1)
+    rhs = rtol_t * max_s
+    if dt == torch.float64:
+        return fp64_maximum(atol_t, rhs)
+    return torch.maximum(atol_t, rhs)
+
+
+def linalg_pinv(
+    A: torch.Tensor,
+    *,
+    atol=None,
+    rtol=None,
+    hermitian: bool = False,
+    rcond=None,
+) -> torch.Tensor:
+    """100% GPU-resident torch.linalg.pinv for FP32 & FP64 (avoids muDNN DOUBLE MaximumTensor crash)."""
+    if rcond is not None and atol is None and rtol is None:
+        rtol = rcond
+    m, n = A.shape[-2], A.shape[-1]
+    if m == 0 or n == 0:
+        return torch.empty(A.shape[:-2] + (n, m), device=A.device, dtype=A.dtype)
+    dt = A.dtype
+    mm_fn = fp64_matmul if dt == torch.float64 else torch.matmul
+    where_fn = fp64_where if dt == torch.float64 else torch.where
+
+    if hermitian:
+        L, Q = torch.linalg.eigh(A)
+        abs_L = L.abs()
+        tol = _linalg_compute_threshold(abs_L, m, n, atol, rtol)
+        mask = abs_L > tol
+        safe_L = where_fn(mask, L, torch.ones_like(L))
+        L_inv = where_fn(mask, 1.0 / safe_L, torch.zeros_like(L))
+        return mm_fn(Q * L_inv.unsqueeze(-2), Q.transpose(-2, -1))
+
+    U, S, Vh = torch.linalg.svd(A, full_matrices=False)
+    tol = _linalg_compute_threshold(S, m, n, atol, rtol)
+    mask = S > tol
+    safe_S = where_fn(mask, S, torch.ones_like(S))
+    S_inv = where_fn(mask, 1.0 / safe_S, torch.zeros_like(S))
+    return mm_fn(Vh.transpose(-2, -1) * S_inv.unsqueeze(-2), U.transpose(-2, -1))
+
+
+def linalg_matrix_rank(
+    A: torch.Tensor,
+    *,
+    atol=None,
+    rtol=None,
+    hermitian: bool = False,
+    tol=None,
+) -> torch.Tensor:
+    """100% GPU-resident torch.linalg.matrix_rank for FP32 & FP64 (avoids muDNN DOUBLE MaximumTensor crash)."""
+    if tol is not None and atol is None and rtol is None:
+        atol = tol
+    m, n = A.shape[-2], A.shape[-1]
+    if m == 0 or n == 0:
+        return torch.zeros(A.shape[:-2], device=A.device, dtype=torch.int64)
+    if hermitian:
+        S = torch.linalg.eigh(A).eigenvalues.abs()
+    else:
+        S = torch.linalg.svdvals(A)
+    thresh = _linalg_compute_threshold(S, m, n, atol, rtol)
+    return (S > thresh).sum(dim=-1, dtype=torch.int64)
+
+
+class _FP64SlogdetFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A: torch.Tensor):
+        n = A.shape[-1]
+        if n == 0:
+            sign = torch.ones(A.shape[:-2], device=A.device, dtype=torch.float64)
+            logabsdet = torch.zeros(A.shape[:-2], device=A.device, dtype=torch.float64)
+            ctx.save_for_backward(A, sign)
+            return sign, logabsdet
+        LU, pivots, _ = torch.linalg.lu_factor_ex(A, check_errors=False)
+        diag = torch.diagonal(LU, dim1=-2, dim2=-1)
+        ar = torch.arange(1, n + 1, device=A.device, dtype=pivots.dtype)
+        swaps = (pivots != ar).sum(dim=-1)
+        perm_sign = 1.0 - 2.0 * (swaps % 2).to(torch.float64)
+        is_zero = (diag == 0.0).any(dim=-1)
+        negs = (diag < 0.0).sum(dim=-1)
+        diag_sign = 1.0 - 2.0 * (negs % 2).to(torch.float64)
+        sign = fp64_where(is_zero, 0.0, perm_sign * diag_sign)
+        safe_abs = fp64_where(diag == 0.0, 1.0, diag.abs())
+        logabsdet = fp64_where(is_zero, float("-inf"), _fp64_raw(safe_abs, "log").sum(dim=-1))
+        ctx.save_for_backward(A, sign)
+        return sign, logabsdet
+
+    @staticmethod
+    def backward(ctx, d_sign: torch.Tensor, d_logabsdet: torch.Tensor):
+        A, _ = ctx.saved_tensors
+        if d_logabsdet is None or A.shape[-1] == 0:
+            return torch.zeros_like(A)
+        inv_AT = torch.linalg.inv(A).transpose(-2, -1)
+        return d_logabsdet.unsqueeze(-1).unsqueeze(-1) * inv_AT
+
+
+def fp64_slogdet(A: torch.Tensor):
+    """100% GPU-resident IEEE FP64 torch.linalg.slogdet via native lu_factor + fp64 log (fwd + bwd)."""
+    sign, logabsdet = _FP64SlogdetFn.apply(A)
+    return torch.return_types.linalg_slogdet((sign, logabsdet))
+
+
+# Higham (2009) exact IEEE FP64 Padé-13 coefficients for matrix_exp
+_PADE13_B = (
+    64764752532480000.0,
+    32382376266240000.0,
+    7771770303897600.0,
+    1187353796428800.0,
+    129060195264000.0,
+    10559470521600.0,
+    670442572800.0,
+    33522128640.0,
+    1323241920.0,
+    40840800.0,
+    960960.0,
+    16380.0,
+    182.0,
+    1.0,
+)
+_PADE13_THETA = 5.371920351148152
+
+
+class _FP64SolveFn(torch.autograd.Function):
+    """Differentiable FP64 linear solve whose backward uses fp64_matmul (avoids C++ at::bmm DOUBLE crash)."""
+
+    @staticmethod
+    def forward(ctx, A: torch.Tensor, B: torch.Tensor):
+        X = torch.linalg.solve(A, B)
+        ctx.save_for_backward(A, X)
+        return X
+
+    @staticmethod
+    def backward(ctx, dX: torch.Tensor):
+        A, X = ctx.saved_tensors
+        dB = torch.linalg.solve(A.transpose(-2, -1), dX)
+        dA = -fp64_matmul(dB, X.transpose(-2, -1)) if ctx.needs_input_grad[0] else None
+        return dA, (dB if ctx.needs_input_grad[1] else None)
+
+
+def fp64_matrix_exp(A: torch.Tensor) -> torch.Tensor:
+    """100% GPU-resident IEEE FP64 matrix_exp via Higham Padé-13 scaling-and-squaring (fwd + bwd)."""
+    n = A.shape[-1]
+    if n == 0:
+        return A.clone()
+    if n == 1:
+        return fp64_unary(A, "exp")
+    # Matrix 1-norm using native FP64 amax (avoids unsupported muDNN max(dim))
+    norm1 = A.abs().sum(dim=-2).amax(dim=-1)
+    max_norm = float(norm1.amax().item()) if norm1.numel() > 0 else 0.0
+    if max_norm > _PADE13_THETA and math.isfinite(max_norm):
+        s = max(0, math.ceil(math.log2(max_norm / _PADE13_THETA)))
+    else:
+        s = 0
+    B = A * (2.0 ** (-s)) if s > 0 else A
+    b = _PADE13_B
+    eye = torch.eye(n, device=A.device, dtype=torch.float64).expand_as(B)
+    B2 = fp64_matmul(B, B)
+    B4 = fp64_matmul(B2, B2)
+    B6 = fp64_matmul(B2, B4)
+    U_inner = fp64_matmul(B6, b[13] * B6 + b[11] * B4 + b[9] * B2) + b[7] * B6 + b[5] * B4 + b[3] * B2 + b[1] * eye
+    U = fp64_matmul(B, U_inner)
+    V = fp64_matmul(B6, b[12] * B6 + b[10] * B4 + b[8] * B2) + b[6] * B6 + b[4] * B4 + b[2] * B2 + b[0] * eye
+    R = _FP64SolveFn.apply(V - U, V + U)
+    for _ in range(s):
+        R = fp64_matmul(R, R)
+    return R

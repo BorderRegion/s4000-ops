@@ -13,12 +13,31 @@ from .ops.act import selu as _s4000_selu
 from .ops.attention import _sdpa_backend_stack, sdpa_s4000
 from .ops.compat import (
     _INT_DTYPES,
+    fp64_addmm,
+    fp64_addmv,
+    fp64_argmax,
+    fp64_argmin,
+    fp64_baddbmm,
+    fp64_bmm,
     fp64_clamp,
     fp64_cumprod,
     fp64_cumsum,
+    fp64_dot,
+    fp64_einsum,
     fp64_layer_norm,
+    fp64_linear,
     fp64_log_softmax,
+    fp64_logsumexp,
+    fp64_matmul,
+    fp64_matrix_exp,
+    fp64_max_dim,
+    fp64_maximum,
+    fp64_min_dim,
+    fp64_minimum,
+    fp64_mv,
+    fp64_slogdet,
     fp64_softmax,
+    fp64_topk,
     fp64_unary,
     fp64_where,
     hfft as _s4000_hfft,
@@ -30,6 +49,8 @@ from .ops.compat import (
     irfft as _s4000_irfft,
     irfft2 as _s4000_irfft2,
     irfftn as _s4000_irfftn,
+    linalg_matrix_rank as _s4000_matrix_rank,
+    linalg_pinv as _s4000_pinv,
     stable_argsort as _s4000_stable_argsort,
     stable_sort as _s4000_stable_sort,
 )
@@ -69,6 +90,7 @@ def patch(
     patch_int_matmul: bool = True,
     patch_scaled_mm: bool = True,
     patch_fp64: bool = True,
+    patch_linalg: bool = True,
     patch_adamw_fused: bool = True,
 ) -> Dict[str, bool]:
     """Patch PyTorch ops in-place with MTT S4000 fixes and optimized kernels.
@@ -676,8 +698,480 @@ def patch(
         torch.Tensor.clamp = _t_clamp_w
         torch.where = _where_w
 
+        # FP64 matmul / linear / einsum family
+        raw_mm = _ORIG["int_matmul"][1] if "int_matmul" in _ORIG else torch.mm
+        raw_sort = _ORIG["sort"][0] if "sort" in _ORIG else torch.sort
+
+        for name in (
+            "matmul", "bmm", "addmm", "baddbmm", "mv", "addmv", "dot", "einsum",
+            "argmax", "argmin", "max", "min", "maximum", "minimum", "topk", "logsumexp",
+        ):
+            saved_fp64["torch"][name] = getattr(torch, name)
+        for name in (
+            "__matmul__", "matmul", "bmm", "addmm", "baddbmm", "mv", "addmv", "dot",
+            "argmax", "argmin", "max", "min", "maximum", "minimum", "topk", "logsumexp",
+        ):
+            if hasattr(torch.Tensor, name):
+                saved_fp64["tensor"][name] = getattr(torch.Tensor, name)
+        saved_fp64["F"]["linear"] = F.linear
+
+        def _is_musa_fp64(t) -> bool:
+            return isinstance(t, torch.Tensor) and t.device.type == "musa" and t.dtype == torch.float64
+
+        orig_mm_t = saved_fp64["torch"]["matmul"]
+        def _fp64_matmul_w(input, other, *, out=None):
+            if _is_musa_fp64(input) and _is_musa_fp64(other) and (input.ndim != 2 or other.ndim != 2):
+                res = fp64_matmul(input, other, orig_mm=raw_mm)
+                if out is not None:
+                    out.copy_(res)
+                    return out
+                return res
+            if out is not None:
+                return orig_mm_t(input, other, out=out)
+            return orig_mm_t(input, other)
+        torch.matmul = _fp64_matmul_w
+
+        orig_ten_dunder_mm = saved_fp64["tensor"]["__matmul__"]
+        def _fp64_ten_dunder_mm_w(self, other):
+            if _is_musa_fp64(self) and _is_musa_fp64(other) and (self.ndim != 2 or other.ndim != 2):
+                return fp64_matmul(self, other, orig_mm=raw_mm)
+            return orig_ten_dunder_mm(self, other)
+        torch.Tensor.__matmul__ = _fp64_ten_dunder_mm_w
+
+        orig_ten_mm_m = saved_fp64["tensor"]["matmul"]
+        def _fp64_ten_mm_m_w(self, other):
+            if _is_musa_fp64(self) and _is_musa_fp64(other) and (self.ndim != 2 or other.ndim != 2):
+                return fp64_matmul(self, other, orig_mm=raw_mm)
+            return orig_ten_mm_m(self, other)
+        torch.Tensor.matmul = _fp64_ten_mm_m_w
+
+        orig_bmm_t = saved_fp64["torch"]["bmm"]
+        def _fp64_bmm_w(input, mat2, *, out=None):
+            if _is_musa_fp64(input) and _is_musa_fp64(mat2):
+                res = fp64_bmm(input, mat2)
+                if out is not None:
+                    out.copy_(res)
+                    return out
+                return res
+            if out is not None:
+                return orig_bmm_t(input, mat2, out=out)
+            return orig_bmm_t(input, mat2)
+        torch.bmm = _fp64_bmm_w
+
+        orig_ten_bmm_m = saved_fp64["tensor"]["bmm"]
+        def _fp64_ten_bmm_w(self, mat2):
+            if _is_musa_fp64(self) and _is_musa_fp64(mat2):
+                return fp64_bmm(self, mat2)
+            return orig_ten_bmm_m(self, mat2)
+        torch.Tensor.bmm = _fp64_ten_bmm_w
+
+        orig_addmm_t = saved_fp64["torch"]["addmm"]
+        def _fp64_addmm_w(input, mat1, mat2, *, beta=1, alpha=1, out=None):
+            if _is_musa_fp64(input) and _is_musa_fp64(mat1) and _is_musa_fp64(mat2):
+                res = fp64_addmm(input, mat1, mat2, beta=beta, alpha=alpha, orig_mm=raw_mm)
+                if out is not None:
+                    out.copy_(res)
+                    return out
+                return res
+            if out is not None:
+                return orig_addmm_t(input, mat1, mat2, beta=beta, alpha=alpha, out=out)
+            return orig_addmm_t(input, mat1, mat2, beta=beta, alpha=alpha)
+        torch.addmm = _fp64_addmm_w
+
+        orig_ten_addmm = saved_fp64["tensor"]["addmm"]
+        def _fp64_ten_addmm_w(self, mat1, mat2, *, beta=1, alpha=1):
+            if _is_musa_fp64(self) and _is_musa_fp64(mat1) and _is_musa_fp64(mat2):
+                return fp64_addmm(self, mat1, mat2, beta=beta, alpha=alpha, orig_mm=raw_mm)
+            return orig_ten_addmm(self, mat1, mat2, beta=beta, alpha=alpha)
+        torch.Tensor.addmm = _fp64_ten_addmm_w
+
+        orig_baddbmm_t = saved_fp64["torch"]["baddbmm"]
+        def _fp64_baddbmm_w(input, batch1, batch2, *, beta=1, alpha=1, out=None):
+            if _is_musa_fp64(input) and _is_musa_fp64(batch1) and _is_musa_fp64(batch2):
+                res = fp64_baddbmm(input, batch1, batch2, beta=beta, alpha=alpha)
+                if out is not None:
+                    out.copy_(res)
+                    return out
+                return res
+            if out is not None:
+                return orig_baddbmm_t(input, batch1, batch2, beta=beta, alpha=alpha, out=out)
+            return orig_baddbmm_t(input, batch1, batch2, beta=beta, alpha=alpha)
+        torch.baddbmm = _fp64_baddbmm_w
+
+        orig_ten_baddbmm = saved_fp64["tensor"]["baddbmm"]
+        def _fp64_ten_baddbmm_w(self, batch1, batch2, *, beta=1, alpha=1):
+            if _is_musa_fp64(self) and _is_musa_fp64(batch1) and _is_musa_fp64(batch2):
+                return fp64_baddbmm(self, batch1, batch2, beta=beta, alpha=alpha)
+            return orig_ten_baddbmm(self, batch1, batch2, beta=beta, alpha=alpha)
+        torch.Tensor.baddbmm = _fp64_ten_baddbmm_w
+
+        orig_mv_t = saved_fp64["torch"]["mv"]
+        def _fp64_mv_w(input, vec, *, out=None):
+            if _is_musa_fp64(input) and _is_musa_fp64(vec):
+                res = fp64_mv(input, vec, orig_mm=raw_mm)
+                if out is not None:
+                    out.copy_(res)
+                    return out
+                return res
+            if out is not None:
+                return orig_mv_t(input, vec, out=out)
+            return orig_mv_t(input, vec)
+        torch.mv = _fp64_mv_w
+
+        orig_ten_mv = saved_fp64["tensor"]["mv"]
+        def _fp64_ten_mv_w(self, vec):
+            if _is_musa_fp64(self) and _is_musa_fp64(vec):
+                return fp64_mv(self, vec, orig_mm=raw_mm)
+            return orig_ten_mv(self, vec)
+        torch.Tensor.mv = _fp64_ten_mv_w
+
+        orig_addmv_t = saved_fp64["torch"]["addmv"]
+        def _fp64_addmv_w(input, mat, vec, *, beta=1, alpha=1, out=None):
+            if _is_musa_fp64(input) and _is_musa_fp64(mat) and _is_musa_fp64(vec):
+                res = fp64_addmv(input, mat, vec, beta=beta, alpha=alpha, orig_mm=raw_mm)
+                if out is not None:
+                    out.copy_(res)
+                    return out
+                return res
+            if out is not None:
+                return orig_addmv_t(input, mat, vec, beta=beta, alpha=alpha, out=out)
+            return orig_addmv_t(input, mat, vec, beta=beta, alpha=alpha)
+        torch.addmv = _fp64_addmv_w
+
+        orig_ten_addmv = saved_fp64["tensor"]["addmv"]
+        def _fp64_ten_addmv_w(self, mat, vec, *, beta=1, alpha=1):
+            if _is_musa_fp64(self) and _is_musa_fp64(mat) and _is_musa_fp64(vec):
+                return fp64_addmv(self, mat, vec, beta=beta, alpha=alpha, orig_mm=raw_mm)
+            return orig_ten_addmv(self, mat, vec, beta=beta, alpha=alpha)
+        torch.Tensor.addmv = _fp64_ten_addmv_w
+
+        orig_dot_t = saved_fp64["torch"]["dot"]
+        def _fp64_dot_w(input, tensor, *, out=None):
+            if _is_musa_fp64(input) and _is_musa_fp64(tensor):
+                res = fp64_dot(input, tensor)
+                if out is not None:
+                    out.copy_(res)
+                    return out
+                return res
+            if out is not None:
+                return orig_dot_t(input, tensor, out=out)
+            return orig_dot_t(input, tensor)
+        torch.dot = _fp64_dot_w
+
+        orig_ten_dot = saved_fp64["tensor"]["dot"]
+        def _fp64_ten_dot_w(self, tensor):
+            if _is_musa_fp64(self) and _is_musa_fp64(tensor):
+                return fp64_dot(self, tensor)
+            return orig_ten_dot(self, tensor)
+        torch.Tensor.dot = _fp64_ten_dot_w
+
+        orig_f_linear = saved_fp64["F"]["linear"]
+        def _fp64_linear_w(input, weight, bias=None):
+            if _is_musa_fp64(input) and _is_musa_fp64(weight):
+                return fp64_linear(input, weight, bias, orig_mm=raw_mm)
+            return orig_f_linear(input, weight, bias)
+        F.linear = _fp64_linear_w
+
+        orig_einsum = saved_fp64["torch"]["einsum"]
+        def _fp64_einsum_w(*args):
+            if len(args) >= 2 and isinstance(args[0], str):
+                ops = list(args[1]) if (len(args) == 2 and isinstance(args[1], (list, tuple))) else list(args[1:])
+                if ops and all(isinstance(t, torch.Tensor) and t.device.type == "musa" for t in ops) and any(
+                    t.dtype == torch.float64 for t in ops
+                ):
+                    ops64 = [t.to(torch.float64) for t in ops]
+                    return fp64_einsum(args[0], *ops64)
+            return orig_einsum(*args)
+        torch.einsum = _fp64_einsum_w
+
+        # FP64 reductions & selection: argmax, argmin, max/min, maximum/minimum, topk, logsumexp
+        orig_argmax = saved_fp64["torch"]["argmax"]
+        def _fp64_argmax_w(input, dim=None, keepdim=False):
+            if _is_musa_fp64(input):
+                return fp64_argmax(input, dim=dim, keepdim=keepdim)
+            return orig_argmax(input, dim=dim, keepdim=keepdim)
+        torch.argmax = _fp64_argmax_w
+
+        orig_ten_argmax = saved_fp64["tensor"]["argmax"]
+        def _fp64_ten_argmax_w(self, dim=None, keepdim=False):
+            if _is_musa_fp64(self):
+                return fp64_argmax(self, dim=dim, keepdim=keepdim)
+            return orig_ten_argmax(self, dim=dim, keepdim=keepdim)
+        torch.Tensor.argmax = _fp64_ten_argmax_w
+
+        orig_argmin = saved_fp64["torch"]["argmin"]
+        def _fp64_argmin_w(input, dim=None, keepdim=False):
+            if _is_musa_fp64(input):
+                return fp64_argmin(input, dim=dim, keepdim=keepdim)
+            return orig_argmin(input, dim=dim, keepdim=keepdim)
+        torch.argmin = _fp64_argmin_w
+
+        orig_ten_argmin = saved_fp64["tensor"]["argmin"]
+        def _fp64_ten_argmin_w(self, dim=None, keepdim=False):
+            if _is_musa_fp64(self):
+                return fp64_argmin(self, dim=dim, keepdim=keepdim)
+            return orig_ten_argmin(self, dim=dim, keepdim=keepdim)
+        torch.Tensor.argmin = _fp64_ten_argmin_w
+
+        orig_maximum = saved_fp64["torch"]["maximum"]
+        def _fp64_maximum_w(input, other, *, out=None):
+            if _is_musa_fp64(input) or _is_musa_fp64(other):
+                if isinstance(input, torch.Tensor) and isinstance(other, torch.Tensor) and input.device.type == "musa" and other.device.type == "musa":
+                    res = fp64_maximum(input, other)
+                    if out is not None:
+                        out.copy_(res)
+                        return out
+                    return res
+            if out is not None:
+                return orig_maximum(input, other, out=out)
+            return orig_maximum(input, other)
+        torch.maximum = _fp64_maximum_w
+
+        orig_ten_maximum = saved_fp64["tensor"]["maximum"]
+        def _fp64_ten_maximum_w(self, other):
+            if (_is_musa_fp64(self) or _is_musa_fp64(other)) and isinstance(other, torch.Tensor) and self.device.type == "musa" and other.device.type == "musa":
+                return fp64_maximum(self, other)
+            return orig_ten_maximum(self, other)
+        torch.Tensor.maximum = _fp64_ten_maximum_w
+
+        orig_minimum = saved_fp64["torch"]["minimum"]
+        def _fp64_minimum_w(input, other, *, out=None):
+            if _is_musa_fp64(input) or _is_musa_fp64(other):
+                if isinstance(input, torch.Tensor) and isinstance(other, torch.Tensor) and input.device.type == "musa" and other.device.type == "musa":
+                    res = fp64_minimum(input, other)
+                    if out is not None:
+                        out.copy_(res)
+                        return out
+                    return res
+            if out is not None:
+                return orig_minimum(input, other, out=out)
+            return orig_minimum(input, other)
+        torch.minimum = _fp64_minimum_w
+
+        orig_ten_minimum = saved_fp64["tensor"]["minimum"]
+        def _fp64_ten_minimum_w(self, other):
+            if (_is_musa_fp64(self) or _is_musa_fp64(other)) and isinstance(other, torch.Tensor) and self.device.type == "musa" and other.device.type == "musa":
+                return fp64_minimum(self, other)
+            return orig_ten_minimum(self, other)
+        torch.Tensor.minimum = _fp64_ten_minimum_w
+
+        orig_max = saved_fp64["torch"]["max"]
+        def _fp64_max_w(input, *args, **kwargs):
+            if _is_musa_fp64(input):
+                if len(args) == 1 and isinstance(args[0], torch.Tensor) and args[0].device.type == "musa":
+                    res = fp64_maximum(input, args[0])
+                    out = kwargs.get("out")
+                    if out is not None:
+                        out.copy_(res)
+                        return out
+                    return res
+                if (len(args) >= 1 and isinstance(args[0], int)) or "dim" in kwargs:
+                    dim = args[0] if len(args) >= 1 else kwargs["dim"]
+                    keepdim = args[1] if len(args) >= 2 else kwargs.get("keepdim", False)
+                    res = fp64_max_dim(input, dim=dim, keepdim=keepdim)
+                    out = kwargs.get("out")
+                    if out is not None:
+                        out[0].copy_(res.values)
+                        out[1].copy_(res.indices)
+                        return out
+                    return res
+            return orig_max(input, *args, **kwargs)
+        torch.max = _fp64_max_w
+
+        orig_ten_max = saved_fp64["tensor"]["max"]
+        def _fp64_ten_max_w(self, *args, **kwargs):
+            if _is_musa_fp64(self):
+                if len(args) == 1 and isinstance(args[0], torch.Tensor) and args[0].device.type == "musa":
+                    return fp64_maximum(self, args[0])
+                if (len(args) >= 1 and isinstance(args[0], int)) or "dim" in kwargs:
+                    dim = args[0] if len(args) >= 1 else kwargs["dim"]
+                    keepdim = args[1] if len(args) >= 2 else kwargs.get("keepdim", False)
+                    return fp64_max_dim(self, dim=dim, keepdim=keepdim)
+            return orig_ten_max(self, *args, **kwargs)
+        torch.Tensor.max = _fp64_ten_max_w
+
+        orig_min = saved_fp64["torch"]["min"]
+        def _fp64_min_w(input, *args, **kwargs):
+            if _is_musa_fp64(input):
+                if len(args) == 1 and isinstance(args[0], torch.Tensor) and args[0].device.type == "musa":
+                    res = fp64_minimum(input, args[0])
+                    out = kwargs.get("out")
+                    if out is not None:
+                        out.copy_(res)
+                        return out
+                    return res
+                if (len(args) >= 1 and isinstance(args[0], int)) or "dim" in kwargs:
+                    dim = args[0] if len(args) >= 1 else kwargs["dim"]
+                    keepdim = args[1] if len(args) >= 2 else kwargs.get("keepdim", False)
+                    res = fp64_min_dim(input, dim=dim, keepdim=keepdim)
+                    out = kwargs.get("out")
+                    if out is not None:
+                        out[0].copy_(res.values)
+                        out[1].copy_(res.indices)
+                        return out
+                    return res
+            return orig_min(input, *args, **kwargs)
+        torch.min = _fp64_min_w
+
+        orig_ten_min = saved_fp64["tensor"]["min"]
+        def _fp64_ten_min_w(self, *args, **kwargs):
+            if _is_musa_fp64(self):
+                if len(args) == 1 and isinstance(args[0], torch.Tensor) and args[0].device.type == "musa":
+                    return fp64_minimum(self, args[0])
+                if (len(args) >= 1 and isinstance(args[0], int)) or "dim" in kwargs:
+                    dim = args[0] if len(args) >= 1 else kwargs["dim"]
+                    keepdim = args[1] if len(args) >= 2 else kwargs.get("keepdim", False)
+                    return fp64_min_dim(self, dim=dim, keepdim=keepdim)
+            return orig_ten_min(self, *args, **kwargs)
+        torch.Tensor.min = _fp64_ten_min_w
+
+        orig_topk = saved_fp64["torch"]["topk"]
+        def _fp64_topk_w(input, k, dim=-1, largest=True, sorted=True, *, out=None):
+            if _is_musa_fp64(input):
+                res = fp64_topk(input, k, dim=dim, largest=largest, sorted=sorted, orig_sort=raw_sort)
+                if out is not None:
+                    out[0].copy_(res.values)
+                    out[1].copy_(res.indices)
+                    return out
+                return res
+            if out is not None:
+                return orig_topk(input, k, dim=dim, largest=largest, sorted=sorted, out=out)
+            return orig_topk(input, k, dim=dim, largest=largest, sorted=sorted)
+        torch.topk = _fp64_topk_w
+
+        orig_ten_topk = saved_fp64["tensor"]["topk"]
+        def _fp64_ten_topk_w(self, k, dim=-1, largest=True, sorted=True):
+            if _is_musa_fp64(self):
+                return fp64_topk(self, k, dim=dim, largest=largest, sorted=sorted, orig_sort=raw_sort)
+            return orig_ten_topk(self, k, dim=dim, largest=largest, sorted=sorted)
+        torch.Tensor.topk = _fp64_ten_topk_w
+
+        orig_lse = saved_fp64["torch"]["logsumexp"]
+        def _fp64_lse_w(input, dim, keepdim=False, *, out=None):
+            if _is_musa_fp64(input):
+                res = fp64_logsumexp(input, dim=dim, keepdim=keepdim)
+                if out is not None:
+                    out.copy_(res)
+                    return out
+                return res
+            if out is not None:
+                return orig_lse(input, dim, keepdim=keepdim, out=out)
+            return orig_lse(input, dim, keepdim=keepdim)
+        torch.logsumexp = _fp64_lse_w
+
+        orig_ten_lse = saved_fp64["tensor"]["logsumexp"]
+        def _fp64_ten_lse_w(self, dim, keepdim=False):
+            if _is_musa_fp64(self):
+                return fp64_logsumexp(self, dim=dim, keepdim=keepdim)
+            return orig_ten_lse(self, dim, keepdim=keepdim)
+        torch.Tensor.logsumexp = _fp64_ten_lse_w
+
         _ORIG["fp64"] = saved_fp64
         applied["fp64"] = True
+
+    if patch_linalg and "linalg" not in _ORIG:
+        saved_linalg: Dict[str, Any] = {
+            "linalg_pinv": torch.linalg.pinv,
+            "linalg_matrix_rank": torch.linalg.matrix_rank,
+            "linalg_slogdet": torch.linalg.slogdet,
+            "linalg_matrix_exp": torch.linalg.matrix_exp,
+            "torch_pinverse": getattr(torch, "pinverse", None),
+            "torch_matrix_rank": getattr(torch, "matrix_rank", None),
+            "torch_slogdet": getattr(torch, "slogdet", None),
+            "torch_matrix_exp": getattr(torch, "matrix_exp", None),
+        }
+
+        orig_l_pinv = saved_linalg["linalg_pinv"]
+        def _l_pinv_w(A, *args, atol=None, rtol=None, hermitian=False, out=None, **kwargs):
+            rcond = kwargs.pop("rcond", None)
+            if args:
+                rcond = args[0]
+            if isinstance(A, torch.Tensor) and A.device.type == "musa" and A.dtype in (torch.float32, torch.float64) and not kwargs:
+                res = _s4000_pinv(A, atol=atol, rtol=rtol, hermitian=hermitian, rcond=rcond)
+                if out is not None:
+                    out.copy_(res)
+                    return out
+                return res
+            if rcond is not None:
+                kwargs["rcond"] = rcond
+            if out is not None:
+                return orig_l_pinv(A, atol=atol, rtol=rtol, hermitian=hermitian, out=out, **kwargs)
+            return orig_l_pinv(A, atol=atol, rtol=rtol, hermitian=hermitian, **kwargs)
+        torch.linalg.pinv = _l_pinv_w
+
+        if saved_linalg["torch_pinverse"] is not None:
+            orig_pinverse = saved_linalg["torch_pinverse"]
+            def _pinverse_w(input, rcond=1e-15):
+                if isinstance(input, torch.Tensor) and input.device.type == "musa" and input.dtype in (torch.float32, torch.float64):
+                    return _s4000_pinv(input, rtol=rcond)
+                return orig_pinverse(input, rcond=rcond)
+            torch.pinverse = _pinverse_w
+
+        orig_l_rank = saved_linalg["linalg_matrix_rank"]
+        def _l_rank_w(A, *args, atol=None, rtol=None, hermitian=False, out=None, **kwargs):
+            tol = kwargs.pop("tol", None)
+            if args:
+                tol = args[0]
+            if isinstance(A, torch.Tensor) and A.device.type == "musa" and A.dtype in (torch.float32, torch.float64) and not kwargs:
+                res = _s4000_matrix_rank(A, atol=atol, rtol=rtol, hermitian=hermitian, tol=tol)
+                if out is not None:
+                    out.copy_(res)
+                    return out
+                return res
+            if tol is not None:
+                kwargs["tol"] = tol
+            if out is not None:
+                return orig_l_rank(A, atol=atol, rtol=rtol, hermitian=hermitian, out=out, **kwargs)
+            return orig_l_rank(A, atol=atol, rtol=rtol, hermitian=hermitian, **kwargs)
+        torch.linalg.matrix_rank = _l_rank_w
+
+        if saved_linalg["torch_matrix_rank"] is not None:
+            orig_t_rank = saved_linalg["torch_matrix_rank"]
+            def _t_rank_w(input, tol=None, symmetric=False):
+                if isinstance(input, torch.Tensor) and input.device.type == "musa" and input.dtype in (torch.float32, torch.float64):
+                    return _s4000_matrix_rank(input, tol=tol, hermitian=symmetric)
+                return orig_t_rank(input, tol=tol, symmetric=symmetric)
+            torch.matrix_rank = _t_rank_w
+
+        orig_l_slogdet = saved_linalg["linalg_slogdet"]
+        def _l_slogdet_w(A, *, out=None):
+            if isinstance(A, torch.Tensor) and A.device.type == "musa" and A.dtype == torch.float64:
+                res = fp64_slogdet(A)
+                if out is not None:
+                    out[0].copy_(res.sign)
+                    out[1].copy_(res.logabsdet)
+                    return out
+                return res
+            if out is not None:
+                return orig_l_slogdet(A, out=out)
+            return orig_l_slogdet(A)
+        torch.linalg.slogdet = _l_slogdet_w
+
+        if saved_linalg["torch_slogdet"] is not None:
+            orig_t_slogdet = saved_linalg["torch_slogdet"]
+            def _t_slogdet_w(input):
+                if isinstance(input, torch.Tensor) and input.device.type == "musa" and input.dtype == torch.float64:
+                    return fp64_slogdet(input)
+                return orig_t_slogdet(input)
+            torch.slogdet = _t_slogdet_w
+
+        orig_l_mexp = saved_linalg["linalg_matrix_exp"]
+        def _l_mexp_w(A):
+            if isinstance(A, torch.Tensor) and A.device.type == "musa" and A.dtype == torch.float64:
+                return fp64_matrix_exp(A)
+            return orig_l_mexp(A)
+        torch.linalg.matrix_exp = _l_mexp_w
+
+        if saved_linalg["torch_matrix_exp"] is not None:
+            orig_t_mexp = saved_linalg["torch_matrix_exp"]
+            def _t_mexp_w(input):
+                if isinstance(input, torch.Tensor) and input.device.type == "musa" and input.dtype == torch.float64:
+                    return fp64_matrix_exp(input)
+                return orig_t_mexp(input)
+            torch.matrix_exp = _t_mexp_w
+
+        _ORIG["linalg"] = saved_linalg
+        applied["linalg"] = True
 
     if patch_adamw_fused and "AdamW" not in _ORIG:
         orig_adamw = torch.optim.AdamW
@@ -724,24 +1218,31 @@ def unpatch() -> None:
     if "fft" in _ORIG:
         for name, ofn in _ORIG.pop("fft").items():
             setattr(torch.fft, name, ofn)
-    if "sort" in _ORIG:
-        orig_t_sort, orig_t_argsort, orig_ten_sort, orig_ten_argsort = _ORIG.pop("sort")
-        torch.sort = orig_t_sort
-        torch.argsort = orig_t_argsort
-        torch.Tensor.sort = orig_ten_sort
-        torch.Tensor.argsort = orig_ten_argsort
-    if "sdpa" in _ORIG:
-        F.scaled_dot_product_attention = _ORIG.pop("sdpa")
-    if "sdpa_kernel" in _ORIG:
-        torch.nn.attention.sdpa_kernel = _ORIG.pop("sdpa_kernel")
-    if "grouped_mm" in _ORIG:
-        orig_f_gmm, orig_t_gmm = _ORIG.pop("grouped_mm")
-        if orig_f_gmm is not None:
-            F.grouped_mm = orig_f_gmm
-        if orig_t_gmm is not None:
-            torch.grouped_mm = orig_t_gmm
-    if "_int_mm" in _ORIG:
-        torch._int_mm = _ORIG.pop("_int_mm")
+    if "linalg" in _ORIG:
+        saved = _ORIG.pop("linalg")
+        torch.linalg.pinv = saved["linalg_pinv"]
+        torch.linalg.matrix_rank = saved["linalg_matrix_rank"]
+        torch.linalg.slogdet = saved["linalg_slogdet"]
+        torch.linalg.matrix_exp = saved["linalg_matrix_exp"]
+        if saved["torch_pinverse"] is not None:
+            torch.pinverse = saved["torch_pinverse"]
+        if saved["torch_matrix_rank"] is not None:
+            torch.matrix_rank = saved["torch_matrix_rank"]
+        if saved["torch_slogdet"] is not None:
+            torch.slogdet = saved["torch_slogdet"]
+        if saved["torch_matrix_exp"] is not None:
+            torch.matrix_exp = saved["torch_matrix_exp"]
+    # Restore fp64 BEFORE int_matmul & sort (strict LIFO unwind for shared hooks like torch.matmul/bmm!)
+    if "fp64" in _ORIG:
+        saved = _ORIG.pop("fp64")
+        for name, ofn in saved["torch"].items():
+            setattr(torch, name, ofn)
+        for name, ofn in saved["tensor"].items():
+            setattr(torch.Tensor, name, ofn)
+        for name, ofn in saved["F"].items():
+            setattr(F, name, ofn)
+    if "_scaled_mm" in _ORIG:
+        torch._scaled_mm = _ORIG.pop("_scaled_mm")
     if "int_matmul" in _ORIG:
         orig_matmul, orig_mm, orig_bmm, orig_ten_matmul, orig_ten_matmul_m, orig_ten_mm, orig_ten_bmm = _ORIG.pop("int_matmul")
         torch.matmul = orig_matmul
@@ -751,16 +1252,24 @@ def unpatch() -> None:
         torch.Tensor.matmul = orig_ten_matmul_m
         torch.Tensor.mm = orig_ten_mm
         torch.Tensor.bmm = orig_ten_bmm
-    if "_scaled_mm" in _ORIG:
-        torch._scaled_mm = _ORIG.pop("_scaled_mm")
-    if "fp64" in _ORIG:
-        saved = _ORIG.pop("fp64")
-        for name, ofn in saved["torch"].items():
-            setattr(torch, name, ofn)
-        for name, ofn in saved["tensor"].items():
-            setattr(torch.Tensor, name, ofn)
-        for name, ofn in saved["F"].items():
-            setattr(F, name, ofn)
+    if "_int_mm" in _ORIG:
+        torch._int_mm = _ORIG.pop("_int_mm")
+    if "grouped_mm" in _ORIG:
+        orig_f_gmm, orig_t_gmm = _ORIG.pop("grouped_mm")
+        if orig_f_gmm is not None:
+            F.grouped_mm = orig_f_gmm
+        if orig_t_gmm is not None:
+            torch.grouped_mm = orig_t_gmm
+    if "sdpa_kernel" in _ORIG:
+        torch.nn.attention.sdpa_kernel = _ORIG.pop("sdpa_kernel")
+    if "sdpa" in _ORIG:
+        F.scaled_dot_product_attention = _ORIG.pop("sdpa")
+    if "sort" in _ORIG:
+        orig_t_sort, orig_t_argsort, orig_ten_sort, orig_ten_argsort = _ORIG.pop("sort")
+        torch.sort = orig_t_sort
+        torch.argsort = orig_t_argsort
+        torch.Tensor.sort = orig_ten_sort
+        torch.Tensor.argsort = orig_ten_argsort
     if "AdamW" in _ORIG:
         torch.optim.AdamW = _ORIG.pop("AdamW")
     _PATCHED = False

@@ -1,4 +1,4 @@
-# Detailed Benchmarks & Hardware Characterization (`v0.4.0`)
+# Detailed Benchmarks & Hardware Characterization (`v0.4.1`)
 
 ## Verified Environment & Measured Hardware Ceilings
 

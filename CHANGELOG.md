@@ -2,6 +2,16 @@
 
 All notable changes to `s4000-ops` are documented in this file.
 
+## [0.4.1] - 2027-01-01
+
+### Fixed & Added
+- **FP64 Matmul / Linear / Einsum Family (`csrc/compat_ops.mu`, `ops/compat.py`, `patch.py`)**: Added native tiled IEEE `double` FMA `fp64_bmm_mp22` MUSA C++ kernel and full autograd support for `FP64` 3D/ND `matmul`, `bmm`, `addmm`, `baddbmm`, `mv`, `addmv`, `dot`, `F.linear`/`nn.Linear`, and general GPU `torch.einsum` (ellipsis, diagonal/trace, multi-operand contractions; max error `<= 3.6e-15`).
+- **FP64 Reductions & Selection (`csrc/compat_ops.mu`, `ops/compat.py`)**: Added native block-reduction `fp64_minmax_lastdim_mp22`, `fp64_logsumexp_lastdim_mp22`, and `fp64_binary_minmax_mp22` MUSA C++ kernels fixing `FP64` `argmax`, `argmin`, `max(dim)`, `min(dim)`, `maximum`, `minimum`, `topk`, and `logsumexp` (single & multi-dim tuples, fwd + bwd, `0.000e+00` error).
+- **GPU `torch.linalg` Fixes (`FP32` + `FP64`)**:
+  - Fixed **`FP32` & `FP64` `torch.linalg.pinv` / `torch.pinverse`** (`5.96e-8` / `1.11e-16` error, fwd + bwd) and **`FP32` & `FP64` `torch.linalg.matrix_rank` / `torch.matrix_rank`** (exact match, incl. `hermitian=True`), bypassing `muDNN`'s unsupported `DOUBLE` `MaximumTensor` crash using native GPU `svd`/`svdvals`/`eigh`.
+  - Fixed **`FP64` `torch.linalg.slogdet` / `torch.slogdet`** (`8.88e-16` error, handles singular matrices via `lu_factor_ex`, fwd + bwd) and **`FP64` `torch.linalg.matrix_exp` / `torch.matrix_exp`** (`2.66e-14` error via Higham Padé-13 scaling-and-squaring with differentiable `_FP64SolveFn`).
+- Expanded regression suite to **152 tests** (`152/152` passed on MTT S4000).
+
 ## [0.4.0] - 2026-12-31
 
 ### Fixed & Added

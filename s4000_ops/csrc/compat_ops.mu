@@ -117,6 +117,174 @@ __global__ void fp64_where_kernel(
     Y[i] = COND[i] ? A[i] : B[i];
 }
 
+template <int IS_MIN>
+__global__ void fp64_binary_minmax_kernel(
+    const double* __restrict__ A,
+    const double* __restrict__ B,
+    double* __restrict__ Y,
+    int64_t n) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double a = A[i];
+    double b = B[i];
+    if (isnan(a) || isnan(b)) {
+        Y[i] = NAN;
+    } else if constexpr (IS_MIN) {
+        Y[i] = (a < b) ? a : b;
+    } else {
+        Y[i] = (a > b) ? a : b;
+    }
+}
+
+__global__ void fp64_bmm_tiled_kernel(
+    const double* __restrict__ A,
+    const double* __restrict__ B,
+    double* __restrict__ C,
+    int64_t batch,
+    int M, int N, int K) {
+    constexpr int TILE = 16;
+    __shared__ double sa[TILE][TILE];
+    __shared__ double sb[TILE][TILE];
+
+    int b = blockIdx.z;
+    int row = blockIdx.y * TILE + threadIdx.y;
+    int col = blockIdx.x * TILE + threadIdx.x;
+    const double* Ab = A + (int64_t)b * M * K;
+    const double* Bb = B + (int64_t)b * K * N;
+    double* Cb = C + (int64_t)b * M * N;
+
+    double acc = 0.0;
+    for (int k0 = 0; k0 < K; k0 += TILE) {
+        int ak = k0 + threadIdx.x;
+        int bk = k0 + threadIdx.y;
+        sa[threadIdx.y][threadIdx.x] = (row < M && ak < K) ? Ab[(int64_t)row * K + ak] : 0.0;
+        sb[threadIdx.y][threadIdx.x] = (bk < K && col < N) ? Bb[(int64_t)bk * N + col] : 0.0;
+        __syncthreads();
+        #pragma unroll
+        for (int t = 0; t < TILE; ++t) {
+            acc = fma(sa[threadIdx.y][t], sb[t][threadIdx.x], acc);
+        }
+        __syncthreads();
+    }
+    if (row < M && col < N) {
+        Cb[(int64_t)row * N + col] = acc;
+    }
+}
+
+template <int IS_MIN>
+__device__ __forceinline__ bool fp64_better(double va, int64_t ia, double vb, int64_t ib) {
+    if (ia < 0) return false;
+    if (ib < 0) return true;
+    bool na = isnan(va);
+    bool nb = isnan(vb);
+    if (na && nb) return ia < ib;
+    if (na) return true;
+    if (nb) return false;
+    if constexpr (IS_MIN) {
+        if (va < vb) return true;
+        if (va > vb) return false;
+        return ia < ib;
+    } else {
+        if (va > vb) return true;
+        if (va < vb) return false;
+        return ia < ib;
+    }
+}
+
+template <int IS_MIN>
+__global__ void fp64_minmax_lastdim_kernel(
+    const double* __restrict__ X,
+    double* __restrict__ VALS,
+    int64_t* __restrict__ IDXS,
+    int64_t R,
+    int64_t N) {
+    constexpr int BLOCK = 256;
+    __shared__ double s_val[BLOCK];
+    __shared__ int64_t s_idx[BLOCK];
+
+    int64_t r = (int64_t)blockIdx.x;
+    if (r >= R) return;
+    const double* xr = X + r * N;
+    int tid = threadIdx.x;
+
+    double best_v = 0.0;
+    int64_t best_i = -1;
+    for (int64_t j = tid; j < N; j += BLOCK) {
+        double v = xr[j];
+        if (fp64_better<IS_MIN>(v, j, best_v, best_i)) {
+            best_v = v;
+            best_i = j;
+        }
+    }
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    __syncthreads();
+
+    for (int stride = BLOCK >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            if (fp64_better<IS_MIN>(s_val[tid + stride], s_idx[tid + stride], s_val[tid], s_idx[tid])) {
+                s_val[tid] = s_val[tid + stride];
+                s_idx[tid] = s_idx[tid + stride];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        VALS[r] = s_val[0];
+        IDXS[r] = s_idx[0];
+    }
+}
+
+__global__ void fp64_logsumexp_lastdim_kernel(
+    const double* __restrict__ X,
+    double* __restrict__ OUT,
+    int64_t R,
+    int64_t N) {
+    constexpr int BLOCK = 256;
+    __shared__ double s_buf[BLOCK];
+
+    int64_t r = (int64_t)blockIdx.x;
+    if (r >= R) return;
+    const double* xr = X + r * N;
+    int tid = threadIdx.x;
+
+    double m = -INFINITY;
+    for (int64_t j = tid; j < N; j += BLOCK) {
+        double v = xr[j];
+        if (isnan(v) || v > m) m = v;
+    }
+    s_buf[tid] = m;
+    __syncthreads();
+    for (int stride = BLOCK >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            double o = s_buf[tid + stride];
+            if (isnan(o) || (!isnan(s_buf[tid]) && o > s_buf[tid])) s_buf[tid] = o;
+        }
+        __syncthreads();
+    }
+    double row_max = s_buf[0];
+    __syncthreads();
+
+    if (isnan(row_max) || isinf(row_max)) {
+        if (tid == 0) OUT[r] = row_max;
+        return;
+    }
+
+    double sum = 0.0;
+    for (int64_t j = tid; j < N; j += BLOCK) {
+        sum += exp(xr[j] - row_max);
+    }
+    s_buf[tid] = sum;
+    __syncthreads();
+    for (int stride = BLOCK >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) s_buf[tid] += s_buf[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        OUT[r] = row_max + log(s_buf[0]);
+    }
+}
+
 // ===========================================================================
 // 2. Native IEEE FP64 Inclusive Scan (cumsum / cumprod along last dim of [R, N])
 // ===========================================================================
@@ -400,6 +568,78 @@ at::Tensor fp64_where_mp22(at::Tensor cond, at::Tensor a, at::Tensor b) {
     auto stream = at::musa::getCurrentMUSAStream();
     fp64_where_kernel<<<blocks, 256, 0, stream>>>(
         cc.data_ptr<bool>(), ac.data_ptr<double>(), bc.data_ptr<double>(), out.data_ptr<double>(), n);
+    return out;
+}
+
+at::Tensor fp64_binary_minmax_mp22(at::Tensor a, at::Tensor b, bool is_min) {
+    c10::musa::MUSAGuard guard(a.device());
+    auto ac = a.contiguous();
+    auto bc = b.contiguous();
+    auto out = at::empty_like(ac);
+    int64_t n = ac.numel();
+    if (n == 0) return out;
+    int64_t blocks = (n + 255) / 256;
+    auto stream = at::musa::getCurrentMUSAStream();
+    if (is_min) {
+        fp64_binary_minmax_kernel<1><<<blocks, 256, 0, stream>>>(
+            ac.data_ptr<double>(), bc.data_ptr<double>(), out.data_ptr<double>(), n);
+    } else {
+        fp64_binary_minmax_kernel<0><<<blocks, 256, 0, stream>>>(
+            ac.data_ptr<double>(), bc.data_ptr<double>(), out.data_ptr<double>(), n);
+    }
+    return out;
+}
+
+at::Tensor fp64_bmm_mp22(at::Tensor a, at::Tensor b) {
+    TORCH_CHECK(a.is_musa() && b.is_musa(), "inputs must be MUSA tensors");
+    TORCH_CHECK(a.dim() == 3 && b.dim() == 3 && a.size(0) == b.size(0) && a.size(2) == b.size(1), "fp64_bmm shape mismatch");
+    TORCH_CHECK(a.scalar_type() == at::kDouble && b.scalar_type() == at::kDouble, "fp64_bmm requires float64");
+    c10::musa::MUSAGuard guard(a.device());
+    auto ac = a.contiguous();
+    auto bc = b.contiguous();
+    int64_t batch = ac.size(0);
+    int M = (int)ac.size(1), K = (int)ac.size(2), N = (int)bc.size(2);
+    auto out = at::empty({batch, M, N}, ac.options());
+    if (batch == 0 || M == 0 || N == 0) return out;
+    dim3 block(16, 16);
+    dim3 grid((N + 15) / 16, (M + 15) / 16, (unsigned)batch);
+    auto stream = at::musa::getCurrentMUSAStream();
+    fp64_bmm_tiled_kernel<<<grid, block, 0, stream>>>(
+        ac.data_ptr<double>(), bc.data_ptr<double>(), out.data_ptr<double>(), batch, M, N, K);
+    return out;
+}
+
+std::vector<at::Tensor> fp64_minmax_lastdim_mp22(at::Tensor x_2d, bool is_min) {
+    c10::musa::MUSAGuard guard(x_2d.device());
+    auto xc = x_2d.contiguous();
+    int64_t R = xc.size(0), N = xc.size(1);
+    auto vals = at::empty({R}, xc.options());
+    auto idxs = at::empty({R}, xc.options().dtype(at::kLong));
+    if (R == 0 || N == 0) return {vals, idxs};
+    auto stream = at::musa::getCurrentMUSAStream();
+    if (is_min) {
+        fp64_minmax_lastdim_kernel<1><<<R, 256, 0, stream>>>(
+            xc.data_ptr<double>(), vals.data_ptr<double>(), idxs.data_ptr<int64_t>(), R, N);
+    } else {
+        fp64_minmax_lastdim_kernel<0><<<R, 256, 0, stream>>>(
+            xc.data_ptr<double>(), vals.data_ptr<double>(), idxs.data_ptr<int64_t>(), R, N);
+    }
+    return {vals, idxs};
+}
+
+at::Tensor fp64_logsumexp_lastdim_mp22(at::Tensor x_2d) {
+    c10::musa::MUSAGuard guard(x_2d.device());
+    auto xc = x_2d.contiguous();
+    int64_t R = xc.size(0), N = xc.size(1);
+    auto out = at::empty({R}, xc.options());
+    if (R == 0) return out;
+    if (N == 0) {
+        out.fill_(-INFINITY);
+        return out;
+    }
+    auto stream = at::musa::getCurrentMUSAStream();
+    fp64_logsumexp_lastdim_kernel<<<R, 256, 0, stream>>>(
+        xc.data_ptr<double>(), out.data_ptr<double>(), R, N);
     return out;
 }
 

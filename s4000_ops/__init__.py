@@ -5,4 +5,4 @@ from .ops import *  # noqa: F401, F403
 from .patch import is_patched, patch, patched_context, unpatch
 from .utils import get_device_info, get_musa_arch, has_musa
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
